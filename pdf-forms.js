@@ -1,0 +1,2687 @@
+// =========================================================================
+// FIELD FORMS: ZOOMABLE DRAG-MAPPER, AI SCANNER, SIGNER, RULED-LINE WRAPPER,
+// SILENT BACKGROUND EMAILER & INDEXEDDB LOCAL DRAFTS (pdf-forms.js)
+// =========================================================================
+let formTemplates = [];
+let formSubmissions = [];
+let activeFillerTemplate = null;
+let signaturePads = {};
+let actEmailWebhookUrl = '';
+let emailWebhookLoaded = false;
+
+// Builder state for Admin uploading/editing a PDF template
+let editingTemplateId = null;
+let builderPdfDoc = null;
+let builderPdfBytes = null;
+let builderPdfDataUrl = null;
+let builderCurrentPage = 1;
+let builderTotalPages = 1;
+let builderFields = [];
+let builderZoom = 1.0;
+let draggingFieldId = null;
+let justFinishedPinDrag = false;
+
+// Persistent Local Drafts state (IndexedDB-backed with automatic localStorage migration)
+const DRAFTS_IDB_NAME = 'ACT_FormDrafts_v1';
+const DRAFTS_IDB_STORE = 'drafts';
+const LEGACY_DRAFTS_LS_KEY = 'act_field_form_drafts_v1';
+const MAX_LOCAL_DRAFTS = 40;
+
+let formDraftsCache = [];
+let formDraftsReadyPromise = null;
+const draftState = {
+  activeTemplateId: null,
+  activeDraftId: null,
+  pendingResumeDraftId: null,
+  initialSnapshotJson: '',
+  currentSubView: 'list',
+  autosaveTimer: null,
+  isRestoring: false
+};
+
+function getPdfNotListedJobId() {
+  return (typeof window !== 'undefined' && window.NOT_LISTED_JOB_ID) || '__NOT_LISTED__';
+}
+
+function getFillerJobFieldValue(fieldId) {
+  const sel = document.getElementById(`fill_${fieldId}`);
+  if (!sel) return '';
+  if (sel.value === getPdfNotListedJobId()) {
+    const customInp = document.getElementById(`fill_custom_${fieldId}`);
+    return customInp ? customInp.value.trim() : '';
+  }
+  return sel.value.trim();
+}
+
+const PDF_ROUTING_PM_PREFIX = '__ASSIGNED_PM__';
+
+function parseTemplateEmailRouting(rawVal) {
+  const s = String(rawVal || '').trim();
+  if (s === PDF_ROUTING_PM_PREFIX) {
+    return { mode: 'pm', email: '' };
+  }
+  if (s.startsWith(PDF_ROUTING_PM_PREFIX + '|')) {
+    return { mode: 'pm', email: s.slice(PDF_ROUTING_PM_PREFIX.length + 1).trim() };
+  }
+  return { mode: 'fixed', email: s };
+}
+
+function serializeTemplateEmailRouting(mode, email) {
+  const cleanEmail = String(email || '').trim();
+  if (mode === 'pm') {
+    return cleanEmail ? `${PDF_ROUTING_PM_PREFIX}|${cleanEmail}` : PDF_ROUTING_PM_PREFIX;
+  }
+  return cleanEmail || null;
+}
+
+function updateAdminTemplateEmailModeUi() {
+  const modeEl = document.getElementById('adminTemplateEmailMode');
+  const lblEl = document.getElementById('adminTemplateEmailLabel');
+  const inpEl = document.getElementById('adminTemplateEmail');
+  const helpEl = document.getElementById('adminTemplateEmailHelp');
+  const mode = modeEl ? modeEl.value : 'fixed';
+  if (mode === 'pm') {
+    if (lblEl) lblEl.textContent = 'Fallback Email if Job Has No PM Email (Optional)';
+    if (inpEl) inpEl.placeholder = 'office@company.com';
+    if (helpEl) helpEl.textContent = "Automatically emails the selected job's assigned Project Manager (uses fallback if job is unlisted or has no PM email).";
+  } else {
+    if (lblEl) lblEl.textContent = 'Designated Email Recipient (Optional)';
+    if (inpEl) inpEl.placeholder = 'hr@company.com';
+    if (helpEl) helpEl.textContent = 'Always pre-fills this recipient even when a Job is selected on the form.';
+  }
+}
+
+function resolveJobPmInfo(jobName) {
+  const cleanName = String(jobName || '').trim();
+  if (!cleanName || cleanName === getPdfNotListedJobId()) return { pmName: '', pmEmail: '' };
+  const pool = (Array.isArray(state.jobs) && state.jobs.length ? state.jobs : (state.allJobs || []));
+  const job = pool.find(j => String(j.name || '').trim() === cleanName)
+    || (state.allJobs || []).find(j => String(j.name || '').trim() === cleanName);
+  if (!job) return { pmName: '', pmEmail: '' };
+
+  let pmName = typeof window.getJobPmName === 'function'
+    ? window.getJobPmName(job)
+    : String(job.pm_name || job.project_manager || '').trim();
+  let pmEmail = String(job.pm_email || '').trim();
+
+  if (!pmEmail && Array.isArray(state.employees)) {
+    let matchedEmp = null;
+    if (job.pm_employee_id) {
+      matchedEmp = state.employees.find(e => String(e.id) === String(job.pm_employee_id));
+    }
+    if (!matchedEmp && typeof window.jobMatchesEmployeePm === 'function') {
+      matchedEmp = state.employees.find(e => window.jobMatchesEmployeePm(job, e));
+    }
+    if (matchedEmp) {
+      if (!pmName) pmName = String(matchedEmp.full_name || '').trim();
+      pmEmail = String(matchedEmp.email || '').trim();
+    }
+  }
+  return { pmName, pmEmail };
+}
+
+function applyFillerEmailRoutingForJob(jobValue) {
+  if (!activeFillerTemplate) return;
+  const routing = parseTemplateEmailRouting(activeFillerTemplate.default_email);
+  const emailInp = document.getElementById('fillerRecipientEmail');
+  const hintEl = document.getElementById('fillerRoutingHint');
+  if (!emailInp) return;
+
+  if (routing.mode !== 'pm') {
+    if (hintEl) {
+      if (routing.email) {
+        hintEl.textContent = `Designated recipient: ${routing.email}`;
+        hintEl.className = 'text-[11px] font-semibold text-sky-300';
+      } else {
+        hintEl.textContent = '';
+        hintEl.className = 'hidden text-[11px] font-semibold';
+      }
+    }
+    return;
+  }
+
+  const val = String(jobValue || '').trim();
+  if (!val) {
+    emailInp.value = routing.email || '';
+    if (hintEl) {
+      hintEl.textContent = routing.email
+        ? `Routes to assigned PM once a Job is selected (fallback: ${routing.email}).`
+        : "Routes automatically to the selected job's assigned Project Manager.";
+      hintEl.className = 'text-[11px] font-semibold text-sky-300';
+    }
+    return;
+  }
+
+  if (val === getPdfNotListedJobId()) {
+    emailInp.value = routing.email || '';
+    if (hintEl) {
+      hintEl.textContent = routing.email
+        ? `Job not listed — using fallback email (${routing.email}).`
+        : 'Job not listed — enter a recipient email above.';
+      hintEl.className = 'text-[11px] font-semibold text-amber-300';
+    }
+    return;
+  }
+
+  const { pmName, pmEmail } = resolveJobPmInfo(val);
+  if (pmEmail) {
+    emailInp.value = pmEmail;
+    if (hintEl) {
+      hintEl.textContent = `✓ Assigned PM: ${pmName ? `${pmName} (${pmEmail})` : pmEmail}`;
+      hintEl.className = 'text-[11px] font-semibold text-emerald-400';
+    }
+  } else {
+    emailInp.value = routing.email || '';
+    if (hintEl) {
+      hintEl.textContent = routing.email
+        ? `No PM email on file for this job${pmName ? ` (${pmName})` : ''} — using fallback (${routing.email}).`
+        : `No PM email on file for this job${pmName ? ` (${pmName})` : ''} — enter a recipient email above.`;
+      hintEl.className = 'text-[11px] font-semibold text-amber-300';
+    }
+  }
+}
+
+function handleFillerJobSelectChange(fieldId, shouldFocus = true) {
+  const sel = document.getElementById(`fill_${fieldId}`);
+  const wrap = document.getElementById(`fill_custom_wrap_${fieldId}`);
+  const inp = document.getElementById(`fill_custom_${fieldId}`);
+  if (!sel || !wrap) return;
+
+  const isNotListed = sel.value === getPdfNotListedJobId();
+  wrap.classList.toggle('hidden', !isNotListed);
+  if (isNotListed && shouldFocus && inp) {
+    inp.focus();
+  }
+  applyFillerEmailRoutingForJob(sel.value);
+}
+
+function selectMenuFeature(featureKey) {
+  if (currentRole !== 'admin' && currentRole !== 'pm' && currentRole !== 'supervisor' && featureKey !== 'receipts' && featureKey !== 'forms') {
+    closeSideMenu();
+    return;
+  }
+  const otherView = document.getElementById('viewOtherModule');
+  const crewView = document.getElementById('viewCrew');
+  const adminView = document.getElementById('viewAdmin');
+  const pmView = document.getElementById('viewPmPortal');
+  const placeholderCard = document.getElementById('otherModulePlaceholderCard');
+  const formsWorkspace = document.getElementById('fieldFormsWorkspace');
+
+  if (pmView) pmView.classList.add('hidden');
+
+  if (featureKey === 'receipts') {
+    otherView.classList.add('hidden');
+    if (currentRole === 'admin') {
+      openAdminPage(currentAdminPage || 'reconcile');
+      return;
+    }
+    crewView.classList.remove('hidden');
+    adminView.classList.add('hidden');
+  } else if (featureKey === 'forms') {
+    document.getElementById('topBarPageTitle').textContent = 'Field Forms (PDF)';
+    crewView.classList.add('hidden');
+    adminView.classList.add('hidden');
+    otherView.classList.remove('hidden');
+    if (placeholderCard) placeholderCard.classList.add('hidden');
+    if (formsWorkspace) formsWorkspace.classList.remove('hidden');
+    const adminTabBtn = document.getElementById('btnFormsAdminTab');
+    if (adminTabBtn) adminTabBtn.classList.toggle('hidden', currentRole !== 'admin');
+    showFormsSubView('list');
+    loadFormTemplatesFromSupabase();
+    injectEmailWebhookAdminButton();
+  } else if (featureKey === 'pm_portal' || featureKey === 'timecards' || featureKey === 'payroll') {
+    const titlesMap = {
+      pm_portal: { top: 'PM Project Hub', eye: 'Project Manager Workspace', h1: 'PM Project Hub — Docs, Receipts, Hours & Payroll', tab: 'docs' },
+      timecards: { top: 'Time Cards',     eye: 'Crew Timekeeping & Hours',  h1: 'Time Cards — Crew Hours Logged',                    tab: 'hours' },
+      payroll:   { top: 'Payroll',        eye: 'Labor Cost & Payroll',      h1: 'Payroll — Project Labor Breakdown',                 tab: 'payroll' }
+    };
+    const cfg = titlesMap[featureKey] || titlesMap.pm_portal;
+    document.getElementById('topBarPageTitle').textContent = cfg.top;
+    const eyeEl = document.getElementById('pmHubEyebrow');
+    const h1El = document.getElementById('pmHubMainHeading');
+    if (eyeEl) eyeEl.textContent = cfg.eye;
+    if (h1El) h1El.textContent = cfg.h1;
+
+    crewView.classList.add('hidden');
+    adminView.classList.add('hidden');
+    otherView.classList.add('hidden');
+    if (placeholderCard) placeholderCard.classList.add('hidden');
+    if (pmView) pmView.classList.remove('hidden');
+    if (typeof window.switchPmPortalTab === 'function') {
+      window.switchPmPortalTab(cfg.tab);
+    }
+    if (typeof window.initPmPortalView === 'function') {
+      window.initPmPortalView();
+    }
+  }
+  closeSideMenu();
+  renderAll();
+}
+
+function showFormsSubView(subView) {
+  draftState.currentSubView = String(subView || 'list').toLowerCase();
+  ['list', 'filler', 'admin_builder'].forEach(k => {
+    const el = document.getElementById(`formsSubView_${k}`);
+    if (el) el.classList.toggle('hidden', k !== subView);
+  });
+  renderDraftsPanel();
+}
+
+function extractFormsStoragePath(publicUrl) {
+  if (!publicUrl || typeof publicUrl !== 'string') return null;
+  const marker = '/storage/v1/object/public/forms/';
+  const idx = publicUrl.indexOf(marker);
+  if (idx === -1) return null;
+  return decodeURIComponent(publicUrl.slice(idx + marker.length).split('?')[0]);
+}
+
+function escapeFormHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+// =========================================================================
+// INDEXEDDB LOCAL DRAFTS ENGINE (WITH LEGACY LOCALSTORAGE MIGRATION)
+// =========================================================================
+function requestDraftPersistentStorage() {
+  try {
+    if (navigator.storage && typeof navigator.storage.persist === 'function') {
+      navigator.storage.persist().catch(() => {});
+    }
+  } catch {}
+}
+
+function openDraftsIdb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
+        db.createObjectStore(DRAFTS_IDB_STORE, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = (e) => resolve(e.target.result);
+    req.onerror = (e) => reject(e.target.error);
+  });
+}
+
+async function idbGetAllDrafts() {
+  const db = await openDraftsIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRAFTS_IDB_STORE, 'readonly');
+    const req = tx.objectStore(DRAFTS_IDB_STORE).getAll();
+    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+    req.onerror = (e) => reject(e.target.error);
+  });
+}
+
+async function idbPutDraft(draft) {
+  const db = await openDraftsIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
+    tx.objectStore(DRAFTS_IDB_STORE).put(draft);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = (e) => reject(e.target.error);
+  });
+}
+
+async function idbDeleteDraft(id) {
+  const db = await openDraftsIdb();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
+    tx.objectStore(DRAFTS_IDB_STORE).delete(id);
+    tx.oncomplete = () => resolve(true);
+    tx.onerror = (e) => reject(e.target.error);
+  });
+}
+
+function sortDraftsNewestFirst(list) {
+  return list.sort((a, b) => Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0));
+}
+
+function ensureDraftsLoaded() {
+  if (formDraftsReadyPromise) return formDraftsReadyPromise;
+  formDraftsReadyPromise = (async () => {
+    requestDraftPersistentStorage();
+    let legacyList = [];
+    try {
+      const raw = window.localStorage.getItem(LEGACY_DRAFTS_LS_KEY);
+      const parsed = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) legacyList = parsed;
+    } catch {}
+
+    try {
+      const existing = await idbGetAllDrafts();
+      const mergedMap = new Map();
+      existing.forEach((d) => { if (d && d.id) mergedMap.set(d.id, d); });
+
+      if (legacyList.length > 0) {
+        for (const d of legacyList) {
+          if (d && d.id && !mergedMap.has(d.id)) {
+            mergedMap.set(d.id, d);
+            await idbPutDraft(d).catch(() => {});
+          }
+        }
+        try { window.localStorage.removeItem(LEGACY_DRAFTS_LS_KEY); } catch {}
+      }
+
+      formDraftsCache = sortDraftsNewestFirst(Array.from(mergedMap.values())).slice(0, MAX_LOCAL_DRAFTS);
+    } catch {
+      // Fallback to localStorage if IndexedDB is blocked in private mode
+      formDraftsCache = sortDraftsNewestFirst(legacyList).slice(0, MAX_LOCAL_DRAFTS);
+    }
+
+    renderDraftsPanel();
+    return formDraftsCache;
+  })();
+  return formDraftsReadyPromise;
+}
+
+function getDraftById(id) {
+  if (!id) return null;
+  return formDraftsCache.find((d) => d.id === id) || null;
+}
+
+function upsertDraftLocal(draft) {
+  const next = formDraftsCache.filter((d) => d.id !== draft.id);
+  next.unshift(draft);
+  const evicted = next.slice(MAX_LOCAL_DRAFTS);
+  formDraftsCache = next.slice(0, MAX_LOCAL_DRAFTS);
+
+  idbPutDraft(draft)
+    .then(() => {
+      evicted.forEach((old) => idbDeleteDraft(old.id).catch(() => {}));
+    })
+    .catch(() => {
+      try {
+        window.localStorage.setItem(LEGACY_DRAFTS_LS_KEY, JSON.stringify(formDraftsCache));
+      } catch {
+        showSimpleToast('Device storage is full — delete old drafts before saving more.', true);
+      }
+    });
+  return true;
+}
+
+function removeDraftByIdLocal(id) {
+  if (!id) return false;
+  const before = formDraftsCache.length;
+  formDraftsCache = formDraftsCache.filter((d) => d.id !== id);
+  if (formDraftsCache.length === before) return false;
+
+  idbDeleteDraft(id).catch(() => {
+    try {
+      window.localStorage.setItem(LEGACY_DRAFTS_LS_KEY, JSON.stringify(formDraftsCache));
+    } catch {}
+  });
+  return true;
+}
+
+function formatDraftStamp(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  }
+  return d.toLocaleDateString('en-US', {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit'
+  });
+}
+
+function getFillerContainerEl() {
+  return document.getElementById('formsSubView_filler');
+}
+
+function isFillerViewVisible() {
+  const filler = getFillerContainerEl();
+  const ws = document.getElementById('fieldFormsWorkspace');
+  if (!filler || !ws) return false;
+  if (filler.classList.contains('hidden') || ws.classList.contains('hidden')) return false;
+  const style = window.getComputedStyle(filler);
+  return style.display !== 'none' && style.visibility !== 'hidden';
+}
+
+function getDraftTrackableControls(container) {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll('input, select, textarea')).filter((el) => {
+    if (el.closest('#actFormDraftBanner')) return false;
+    const type = String(el.type || '').toLowerCase();
+    if (type === 'file' || type === 'button' || type === 'submit' || type === 'reset') return false;
+    return Boolean(el.id || el.name);
+  });
+}
+
+function getDraftControlKey(el, idx) {
+  if (el.id) return `id::${el.id}`;
+  if (el.name && (el.type === 'radio' || el.type === 'checkbox')) {
+    return `name::${el.name}::${el.value || idx}`;
+  }
+  if (el.name) return `name::${el.name}`;
+  return `idx::${idx}`;
+}
+
+function captureDraftControls(container) {
+  const controls = getDraftTrackableControls(container);
+  const values = {};
+  const nlId = getPdfNotListedJobId();
+  let filledCount = 0;
+  let totalCount = 0;
+
+  controls.forEach((el, idx) => {
+    const key = getDraftControlKey(el, idx);
+    const type = String(el.type || '').toLowerCase();
+    const isHiddenCustomJob = Boolean(el.id && el.id.startsWith('fill_custom_') && el.closest('.hidden'));
+
+    if (type === 'checkbox' || type === 'radio') {
+      values[key] = { kind: 'checked', checked: Boolean(el.checked) };
+      totalCount += 1;
+      if (el.checked) filledCount += 1;
+    } else {
+      const val = String(el.value ?? '');
+      values[key] = { kind: 'value', value: val };
+      if (type !== 'hidden' && !isHiddenCustomJob) {
+        // When "Not Listed" is chosen, count the manual Job Name input instead of the select placeholder
+        if (val === nlId && el.tagName === 'SELECT') return;
+        totalCount += 1;
+        if (val.trim() !== '') filledCount += 1;
+      }
+    }
+  });
+
+  return { values, filledCount, totalCount };
+}
+
+function captureSignedDraftCanvases() {
+  const signed = {};
+  Object.entries(signaturePads).forEach(([fieldId, pad]) => {
+    if (pad && pad.canvas && pad.hasInk && pad.hasInk()) {
+      try {
+        signed[`id::sigCanvas_${fieldId}`] = pad.canvas.toDataURL('image/png');
+      } catch {}
+    }
+  });
+  return signed;
+}
+
+function extractDraftJobName(container, template) {
+  if (!container) return '';
+  if (template && Array.isArray(template.fields)) {
+    const jobField = template.fields.find(
+      (f) => f.type === 'job' || /\b(job\s*name|project\s*name|job\s*#?)\b/i.test(f.label || '')
+    );
+    if (jobField) {
+      if (jobField.type === 'job') {
+        const val = getFillerJobFieldValue(jobField.id);
+        if (val) return val;
+      } else {
+        const el = document.getElementById(`fill_${jobField.id}`);
+        if (el && String(el.value || '').trim()) return String(el.value).trim();
+      }
+    }
+  }
+  return '';
+}
+
+function buildCurrentDraft(forceCreate = false) {
+  const container = getFillerContainerEl();
+  if (!container || !draftState.activeTemplateId) return null;
+
+  const { values, filledCount, totalCount } = captureDraftControls(container);
+  const canvases = captureSignedDraftCanvases();
+  const signedCount = Object.keys(canvases).length;
+
+  const currentSignature = JSON.stringify({ values, canvases });
+  if (!forceCreate && currentSignature === draftState.initialSnapshotJson) return null;
+  if (!forceCreate && filledCount === 0 && signedCount === 0) return null;
+
+  const template = formTemplates.find((t) => String(t.id) === String(draftState.activeTemplateId)) || activeFillerTemplate;
+  const existing = getDraftById(draftState.activeDraftId);
+  const draftId =
+    draftState.activeDraftId ||
+    `draft_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+  draftState.activeDraftId = draftId;
+
+  const emp = (state.employees || []).find((e) => e.id === activeCrewEmployeeId);
+  const savedBy = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : '');
+
+  return {
+    id: draftId,
+    templateId: String(draftState.activeTemplateId),
+    templateTitle: template?.title || existing?.templateTitle || 'Field PDF Form',
+    jobName: extractDraftJobName(container, template) || existing?.jobName || '',
+    savedBy: savedBy || existing?.savedBy || '',
+    filledCount: filledCount + signedCount,
+    totalCount: Math.max(totalCount + signedCount, filledCount + signedCount),
+    hasSignature: signedCount > 0,
+    values,
+    canvases,
+    createdAt: existing?.createdAt || new Date().toISOString(),
+    updatedAt: new Date().toISOString()
+  };
+}
+
+function restoreDraftIntoFiller(draft) {
+  const container = getFillerContainerEl();
+  if (!container || !draft) return;
+
+  draftState.isRestoring = true;
+  try {
+    const controls = getDraftTrackableControls(container);
+    const savedValues = draft.values || {};
+    let recipientEmailEntry = null;
+
+    controls.forEach((el, idx) => {
+      const key = getDraftControlKey(el, idx);
+      const entry = savedValues[key];
+      if (!entry) return;
+
+      if (el.id === 'fillerRecipientEmail') {
+        recipientEmailEntry = { el, entry };
+        return;
+      }
+
+      if (entry.kind === 'checked') {
+        el.checked = Boolean(entry.checked);
+      } else if (entry.kind === 'value') {
+        el.value = entry.value ?? '';
+      }
+
+      if (el.tagName === 'SELECT' && el.id && el.id.startsWith('fill_')) {
+        handleFillerJobSelectChange(el.id.slice(5), false);
+      }
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+
+    if (recipientEmailEntry && recipientEmailEntry.entry.kind === 'value') {
+      recipientEmailEntry.el.value = recipientEmailEntry.entry.value ?? '';
+      recipientEmailEntry.el.dispatchEvent(new Event('input', { bubbles: true }));
+    }
+
+    // Restore drawn signature canvases directly through signaturePads so hasInk() becomes true
+    const savedCanvases = draft.canvases || {};
+    Object.entries(signaturePads).forEach(([fieldId, pad]) => {
+      const dataUrl = savedCanvases[`id::sigCanvas_${fieldId}`];
+      if (dataUrl && pad && typeof pad.loadDataUrl === 'function') {
+        pad.loadDataUrl(dataUrl);
+      }
+    });
+  } finally {
+    setTimeout(() => {
+      draftState.isRestoring = false;
+    }, 80);
+  }
+}
+
+function persistCurrentFormDraft(forceCreate = false, showToastMsg = false) {
+  if (draftState.isRestoring || !draftState.activeTemplateId || !isFillerViewVisible()) return null;
+  const draft = buildCurrentDraft(forceCreate);
+  if (!draft) {
+    if (showToastMsg) showSimpleToast('Fill in at least one field before saving a draft.', true);
+    return null;
+  }
+  upsertDraftLocal(draft);
+  updateFillerDraftBanner(draft);
+  renderDraftsPanel();
+  if (showToastMsg) {
+    showSimpleToast('Draft saved to this device — resume anytime.', false);
+  }
+  return draft;
+}
+
+function scheduleFormDraftAutosave() {
+  if (draftState.isRestoring || !draftState.activeTemplateId) return;
+  if (draftState.autosaveTimer) clearTimeout(draftState.autosaveTimer);
+  draftState.autosaveTimer = setTimeout(() => {
+    draftState.autosaveTimer = null;
+    persistCurrentFormDraft(false, false);
+  }, 450);
+}
+
+function clearActiveDraftAfterSend() {
+  if (draftState.autosaveTimer) {
+    clearTimeout(draftState.autosaveTimer);
+    draftState.autosaveTimer = null;
+  }
+  if (draftState.activeDraftId) {
+    removeDraftByIdLocal(draftState.activeDraftId);
+  }
+  draftState.activeDraftId = null;
+  draftState.activeTemplateId = null;
+  renderDraftsPanel();
+}
+
+function ensureDraftsPanelEl() {
+  const listView = document.getElementById('formsSubView_list') || document.getElementById('fieldFormsWorkspace');
+  if (!listView) return null;
+
+  let panel = document.getElementById('actFormDraftsPanel');
+  if (panel) return panel;
+
+  panel = document.createElement('div');
+  panel.id = 'actFormDraftsPanel';
+  panel.className = 'hidden mb-3';
+  listView.insertBefore(panel, listView.firstChild);
+  return panel;
+}
+
+function renderDraftsPanel() {
+  const panel = ensureDraftsPanelEl();
+  if (!panel) return;
+
+  const shouldShow =
+    draftState.currentSubView === 'list' &&
+    !isFillerViewVisible() &&
+    formDraftsCache.length > 0;
+
+  panel.classList.toggle('hidden', !shouldShow);
+  if (!shouldShow) return;
+
+  const rowsHtml = formDraftsCache
+    .map((draft) => {
+      const stamp = formatDraftStamp(draft.updatedAt);
+      const progress =
+        draft.totalCount > 0 ? `${draft.filledCount}/${draft.totalCount} filled` : 'In progress';
+      return `
+        <div class="flex items-center gap-2 px-3 py-2.5 border-b border-slate-800 last:border-b-0 hover:bg-slate-800/60 transition">
+          <button type="button" data-resume-draft="${escapeFormHtml(draft.id)}"
+            class="min-w-0 flex-1 text-left">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+              <span class="text-sm font-bold text-white truncate">${escapeFormHtml(draft.templateTitle)}</span>
+            </div>
+            <div class="text-[11px] text-slate-400 truncate mt-0.5">
+              ${draft.jobName ? `<span class="text-emerald-300 font-semibold">${escapeFormHtml(draft.jobName)}</span> • ` : ''}
+              <span>${escapeFormHtml(progress)}</span>${draft.hasSignature ? ' • Signed' : ' • Needs signature'}${stamp ? ` • ${escapeFormHtml(stamp)}` : ''}
+            </div>
+          </button>
+
+          <div class="flex items-center gap-1.5 shrink-0">
+            <button type="button" data-resume-draft="${escapeFormHtml(draft.id)}"
+              class="h-8 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold">
+              Resume
+            </button>
+            <button type="button" data-delete-draft="${escapeFormHtml(draft.id)}" title="Delete draft"
+              class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
+              ✕
+            </button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  panel.innerHTML = `
+    <div class="rounded-xl bg-slate-900 border border-amber-500/40 overflow-hidden">
+      <div class="px-3 py-2 bg-amber-500/10 border-b border-slate-800 flex items-center justify-between gap-2">
+        <span class="text-xs font-extrabold uppercase tracking-wider text-amber-300 truncate">
+          In-Progress Drafts (${formDraftsCache.length})
+        </span>
+        <span class="text-[10px] font-semibold text-slate-400 shrink-0">Saved on this device</span>
+      </div>
+      <div>${rowsHtml}</div>
+    </div>
+  `;
+
+  panel.querySelectorAll('[data-resume-draft]').forEach((btn) => {
+    btn.onclick = () => resumeDraftById(btn.getAttribute('data-resume-draft'));
+  });
+
+  panel.querySelectorAll('[data-delete-draft]').forEach((btn) => {
+    btn.onclick = (e) => {
+      e.stopPropagation();
+      const id = btn.getAttribute('data-delete-draft');
+      const target = getDraftById(id);
+      if (!target) return;
+      const label = target.jobName
+        ? `${target.templateTitle} (${target.jobName})`
+        : target.templateTitle;
+      if (!confirm(`Delete saved draft "${label}" from this device? This cannot be undone.`)) return;
+      removeDraftByIdLocal(id);
+      if (draftState.activeDraftId === id) draftState.activeDraftId = null;
+      renderDraftsPanel();
+      showSimpleToast('Draft deleted from this device.', false);
+    };
+  });
+}
+
+function ensureFillerDraftBannerEl() {
+  const filler = getFillerContainerEl();
+  if (!filler) return null;
+
+  let bar = document.getElementById('actFormDraftBanner');
+  if (bar && filler.contains(bar)) return bar;
+  if (bar) bar.remove();
+
+  bar = document.createElement('div');
+  bar.id = 'actFormDraftBanner';
+  bar.className =
+    'mb-3 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 flex items-center justify-between gap-2';
+  filler.insertBefore(bar, filler.firstChild);
+  return bar;
+}
+
+function updateFillerDraftBanner(draft) {
+  const bar = ensureFillerDraftBannerEl();
+  if (!bar) return;
+
+  const statusHtml = draft
+    ? `<span class="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
+       <span class="text-xs font-semibold text-slate-200 truncate">Saved on device • ${escapeFormHtml(formatDraftStamp(draft.updatedAt))}</span>`
+    : `<span class="w-2 h-2 rounded-full bg-amber-400 shrink-0"></span>
+       <span class="text-xs font-semibold text-slate-300 truncate">Autosaves on this device until sent</span>`;
+
+  bar.innerHTML = `
+    <div class="flex items-center gap-2 min-w-0 flex-1">${statusHtml}</div>
+    <div class="flex items-center gap-1.5 shrink-0">
+      <button id="actFormSaveDraftBtn" type="button"
+        class="h-8 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 text-xs font-extrabold">
+        Save Draft
+      </button>
+      ${
+        draft
+          ? `<button id="actFormDiscardDraftBtn" type="button" title="Delete this draft"
+              class="w-8 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/30 border border-rose-500/30 text-rose-300 text-xs font-bold flex items-center justify-center">
+              ✕
+            </button>`
+          : ''
+      }
+    </div>
+  `;
+
+  document.getElementById('actFormSaveDraftBtn').onclick = () => {
+    const saved = persistCurrentFormDraft(true, true);
+    if (saved) showFormsSubView('list');
+  };
+
+  const discardBtn = document.getElementById('actFormDiscardDraftBtn');
+  if (discardBtn && draft) {
+    discardBtn.onclick = () => {
+      if (!confirm(`Discard saved draft "${draft.templateTitle}" from this device?`)) return;
+      removeDraftByIdLocal(draft.id);
+      draftState.activeDraftId = null;
+      draftState.activeTemplateId = null;
+      showFormsSubView('list');
+      showSimpleToast('Draft discarded.', false);
+    };
+  }
+}
+
+function bindFillerAutosaveListeners() {
+  const filler = getFillerContainerEl();
+  if (!filler || filler.dataset.actDraftBound === '1') return;
+  filler.dataset.actDraftBound = '1';
+
+  filler.addEventListener('input', (e) => {
+    if (e.target.closest('#actFormDraftBanner')) return;
+    scheduleFormDraftAutosave();
+  });
+
+  filler.addEventListener('change', (e) => {
+    if (e.target.closest('#actFormDraftBanner')) return;
+    scheduleFormDraftAutosave();
+  });
+}
+
+function resumeDraftById(draftId) {
+  const draft = getDraftById(draftId);
+  if (!draft) {
+    showSimpleToast('That draft could not be found.', true);
+    renderDraftsPanel();
+    return;
+  }
+  const tpl = formTemplates.find((t) => String(t.id) === String(draft.templateId));
+  if (!tpl) {
+    showSimpleToast('That form template is no longer available.', true);
+    return;
+  }
+  draftState.pendingResumeDraftId = draft.id;
+  if (typeof window.openFormFiller === 'function') {
+    window.openFormFiller(draft.templateId);
+  }
+}
+
+window.ACTFormDrafts = {
+  list: () => [...formDraftsCache],
+  resume: resumeDraftById,
+  saveNow: () => persistCurrentFormDraft(true, true),
+  clearActive: clearActiveDraftAfterSend,
+  refresh: renderDraftsPanel
+};
+
+// =========================================================================
+// SILENT BACKGROUND EMAIL WEBHOOK CONFIG (GOOGLE APPS SCRIPT + SUPABASE)
+// =========================================================================
+async function loadEmailWebhookFromSupabase() {
+  try {
+    const cached = localStorage.getItem('fieldops_email_webhook_url');
+    if (cached) actEmailWebhookUrl = cached.trim();
+  } catch (e) {}
+
+  if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+    try {
+      const { data, error } = await supabaseClient
+        .from('app_settings')
+        .select('ocr_api_key')
+        .eq('id', 'email_webhook_url')
+        .maybeSingle();
+      if (!error && data?.ocr_api_key) {
+        actEmailWebhookUrl = data.ocr_api_key.trim();
+        try { localStorage.setItem('fieldops_email_webhook_url', actEmailWebhookUrl); } catch (e) {}
+      }
+      emailWebhookLoaded = true;
+    } catch (e) {}
+  }
+  injectEmailWebhookAdminButton();
+}
+
+function injectEmailWebhookAdminButton() {
+  const adminTabBtn = document.getElementById('btnFormsAdminTab');
+  if (!adminTabBtn || !adminTabBtn.parentNode) return;
+
+  let hookBtn = document.getElementById('btnFormsEmailWebhookConfig');
+  if (!hookBtn) {
+    hookBtn = document.createElement('button');
+    hookBtn.id = 'btnFormsEmailWebhookConfig';
+    hookBtn.setAttribute('onclick', 'openEmailWebhookConfigModal()');
+    hookBtn.className = 'px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-700 text-emerald-300 border border-emerald-500/40 font-bold text-xs';
+    adminTabBtn.parentNode.appendChild(hookBtn);
+  }
+
+  const isAdmin = (typeof getActiveUserEffectiveRole === 'function')
+    ? getActiveUserEffectiveRole() === 'admin'
+    : (typeof currentRole !== 'undefined' && currentRole === 'admin');
+
+  hookBtn.classList.toggle('hidden', !isAdmin);
+  hookBtn.textContent = actEmailWebhookUrl ? '✉ Auto-Email: Active' : '✉ Auto-Email (Proxy)';
+}
+
+window.openEmailWebhookConfigModal = function() {
+  document.getElementById('modalTitle').textContent = 'Silent Background PDF Email Setup';
+  document.getElementById('modalBody').innerHTML = `
+    <div class="space-y-3.5 text-xs">
+      <p class="text-slate-300 leading-relaxed">
+        Paste your <strong>Google Apps Script Web App URL</strong> below. Once saved, it syncs to Supabase so every user's phone automatically emails completed PDF forms in the background with one tap.
+      </p>
+      <div>
+        <label class="block font-bold text-slate-300 mb-1">Google Apps Script Web App URL (<span class="font-mono text-emerald-400">.../exec</span>)</label>
+        <input type="url" id="inpEmailWebhookUrl" value="${(actEmailWebhookUrl || '').replace(/"/g, '&quot;')}" placeholder="https://script.google.com/macros/s/.../exec" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-white font-mono text-[11px]" />
+      </div>
+      <div class="flex flex-wrap gap-2 pt-2">
+        <button onclick="saveEmailWebhookUrl(false)" class="flex-1 py-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold shadow">
+          💾 Save & Sync to All Devices
+        </button>
+        <button onclick="saveEmailWebhookUrl(true)" id="btnTestEmailWebhook" class="px-4 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold shadow">
+          ✉ Save & Send Test Email
+        </button>
+        <button onclick="closeModal()" class="px-4 py-3 rounded-xl bg-slate-800 text-slate-300 font-bold border border-slate-700">
+          Cancel
+        </button>
+      </div>
+    </div>
+  `;
+  document.getElementById('appModal').classList.remove('hidden');
+};
+
+window.saveEmailWebhookUrl = async function(sendTest) {
+  const val = (document.getElementById('inpEmailWebhookUrl')?.value || '').trim();
+  actEmailWebhookUrl = val;
+  try { localStorage.setItem('fieldops_email_webhook_url', val); } catch (e) {}
+
+  if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+    try {
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      await supabaseClient.rpc('act_upsert_app_setting', {
+        p_session_token: token,
+        p_id: 'email_webhook_url',
+        p_ocr_api_key: val
+      });
+    } catch (e) {}
+  }
+
+  injectEmailWebhookAdminButton();
+
+  if (!sendTest) {
+    closeModal();
+    return showSimpleToast(val ? 'Auto-Email Webhook Synced!' : 'Webhook Cleared', false);
+  }
+
+  if (!val) return showSimpleToast('Paste your Web App URL first', true);
+
+  const testBtn = document.getElementById('btnTestEmailWebhook');
+  if (testBtn) {
+    testBtn.disabled = true;
+    testBtn.textContent = 'Sending Test...';
+  }
+
+  try {
+    const fetchFn = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const res = await fetchFn(val, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify({
+        recipientEmail: 'jake@advconcrete.com',
+        subject: 'ACT App — Silent Background Email Test',
+        body: 'Your ACT Silent Background Emailer is connected and working!',
+        senderName: 'ACT Field Forms'
+      })
+    });
+    const out = await res.json();
+    if (out && out.ok) {
+      closeModal();
+      showSimpleToast('Test Email Sent Successfully!', false);
+    } else {
+      showSimpleToast(`Webhook Error: ${out?.error || 'Check permissions'}`, true);
+    }
+  } catch (err) {
+    showSimpleToast(`Connection Error: ${err.message}`, true);
+  } finally {
+    if (testBtn) {
+      testBtn.disabled = false;
+      testBtn.textContent = '✉ Save & Send Test Email';
+    }
+  }
+};
+
+function uint8ToBase64(uint8) {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < uint8.length; i += chunkSize) {
+    binary += String.fromCharCode.apply(null, uint8.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+// =========================================================================
+// TEMPLATES & SUBMISSIONS DATA LOADING
+// =========================================================================
+async function loadFormTemplatesFromSupabase() {
+  ensureDraftsLoaded();
+  try {
+    const cachedTpl = localStorage.getItem('fieldops_form_templates');
+    if (cachedTpl) formTemplates = JSON.parse(cachedTpl);
+    const cachedSub = localStorage.getItem('fieldops_form_submissions');
+    if (cachedSub) formSubmissions = JSON.parse(cachedSub);
+  } catch (e) {}
+
+  if (!emailWebhookLoaded) {
+    loadEmailWebhookFromSupabase();
+  } else {
+    injectEmailWebhookAdminButton();
+  }
+
+  if (supabaseClient && isOnline) {
+    try {
+      const [tplRes, subRes] = await Promise.all([
+        supabaseClient.from('form_templates').select('*').order('created_at', { ascending: false }),
+        supabaseClient.from('form_submissions').select('*').order('created_at', { ascending: false }).limit(50)
+      ]);
+      if (!tplRes.error && tplRes.data) {
+        formTemplates = tplRes.data;
+        try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
+      }
+      if (!subRes.error && subRes.data) {
+        formSubmissions = subRes.data;
+      }
+    } catch (err) {
+      console.warn('Forms load warning:', err);
+    }
+  }
+  if (typeof window.syncQueuedFormState === 'function') {
+    await window.syncQueuedFormState();
+  }
+  try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
+  renderAvailableFormsList();
+}
+
+function renderAvailableFormsList() {
+  injectEmailWebhookAdminButton();
+  renderDraftsPanel();
+  const listEl = document.getElementById('availableFormsList');
+  const subEl = document.getElementById('completedFormsList');
+  if (!listEl || !subEl) return;
+
+  listEl.innerHTML = formTemplates.map(t => {
+    const fieldCount = Array.isArray(t.fields) ? t.fields.length : 0;
+    return `
+      <div class="p-3 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-between gap-2">
+        <div class="min-w-0">
+          <div class="text-xs font-bold text-white truncate">${escapeFormHtml(t.title)}</div>
+          <div class="text-[11px] text-slate-400">${fieldCount} input field(s) ${(() => { const r = parseTemplateEmailRouting(t.default_email); if (r.mode === 'pm') return `• Sends to Assigned PM${r.email ? ` (fallback: ${escapeFormHtml(r.email)})` : ''}`; return r.email ? `• Sends to ${escapeFormHtml(r.email)}` : ''; })()}</div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          <button onclick="openFormFiller('${t.id}')" class="px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs shadow">
+            Fill & Sign
+          </button>
+          ${currentRole === 'admin' ? `
+            <button onclick="openEditFormTemplate('${t.id}')" title="Edit Pin Locations" class="px-2.5 py-2 rounded-xl bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-xs">
+              Edit
+            </button>
+            <button onclick="promptDeleteFormItem('template', '${t.id}')" title="Delete Template" class="px-2.5 py-2 rounded-xl bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-xs">
+              ✕
+            </button>
+          ` : ''}
+        </div>
+      </div>
+    `;
+  }).join('') || `<p class="text-xs text-slate-500 py-3">No PDF form templates uploaded yet. ${currentRole === 'admin' ? 'Click "+ Upload / Map PDF Template" above to add one.' : ''}</p>`;
+
+  const queuedIds = window._actQueuedFormIds instanceof Set ? window._actQueuedFormIds : new Set();
+  const sortedSubs = [...formSubmissions].sort((a, b) => {
+    const ta = a && a.created_at ? new Date(a.created_at).getTime() : 0;
+    const tb = b && b.created_at ? new Date(b.created_at).getTime() : 0;
+    return (Number.isFinite(tb) ? tb : 0) - (Number.isFinite(ta) ? ta : 0);
+  });
+
+  subEl.innerHTML = sortedSubs.map(s => {
+    const dateStr = s.created_at ? new Date(s.created_at).toLocaleDateString() : '';
+    const isQueued = queuedIds.has(s.id);
+    const statusBadge = isQueued
+      ? `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold text-[10px] uppercase tracking-wide shrink-0">Queued</span>`
+      : `<span class="inline-flex items-center px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold text-[10px] uppercase tracking-wide shrink-0">Sent</span>`;
+    return `
+      <div class="p-3 rounded-xl bg-slate-900 border ${isQueued ? 'border-amber-500/40' : 'border-slate-800'} flex items-center justify-between gap-2 text-xs">
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5 min-w-0">
+            <span class="font-bold text-white truncate">${escapeFormHtml(s.template_title || 'Completed Form')}</span>
+            ${statusBadge}
+          </div>
+          <div class="text-[11px] text-slate-400 truncate">${escapeFormHtml(s.submitted_by || 'Crew')} • ${dateStr} ${s.job_name ? `• ${escapeFormHtml(s.job_name)}` : ''}</div>
+        </div>
+        <div class="flex items-center gap-1.5 shrink-0">
+          ${isQueued && typeof isOnline !== 'undefined' && isOnline ? `<button type="button" onclick="window.flushOfflineFormQueue && window.flushOfflineFormQueue(true)" class="px-2 py-1.5 rounded-lg bg-amber-600/30 hover:bg-amber-600/50 text-amber-200 border border-amber-500/40 font-bold text-[11px]">Retry</button>` : ''}
+          ${s.filled_pdf_url ? `<button type="button" onclick="openPrivateFormPdf(event, '${escapeFormHtml(s.filled_pdf_url)}')" class="px-2.5 py-1.5 rounded-lg bg-indigo-600/30 hover:bg-indigo-600/50 text-indigo-200 border border-indigo-500/40 font-bold text-[11px]">View PDF</button>` : ''}
+          <button onclick="promptDeleteFormItem('submission', '${s.id}')" title="Delete Completed Form" class="px-2.5 py-1.5 rounded-lg bg-red-950/60 hover:bg-red-900 text-red-300 border border-red-500/30 font-bold text-[11px]">
+            ✕
+          </button>
+        </div>
+      </div>
+    `;
+  }).join('') || `<p class="text-xs text-slate-500 py-3">No completed forms submitted yet.</p>`;
+}
+
+function promptDeleteFormItem(mode, id) {
+  const isTemplate = mode === 'template';
+  const item = isTemplate
+    ? formTemplates.find(t => t.id === id)
+    : formSubmissions.find(s => s.id === id);
+  if (!item) return;
+
+  const label = isTemplate ? item.title : `${item.template_title || 'Form'} (${item.submitted_by || 'Crew'})`;
+  document.getElementById('modalTitle').textContent = isTemplate ? 'Confirm Delete PDF Template' : 'Confirm Delete Completed Form';
+  document.getElementById('modalBody').innerHTML = `
+    <div class="space-y-4">
+      <div class="p-3.5 rounded-xl bg-red-950/80 border border-red-500/60 text-red-100 space-y-1.5">
+        <p class="text-xs font-bold">Are you sure you want to permanently delete "${escapeFormHtml(label)}"?</p>
+        <p class="text-[11px] text-red-200/90">
+          ${isTemplate
+            ? 'This will remove the mapped PDF template and delete its file from Supabase cloud storage.'
+            : 'This will remove this completed form record and delete its generated PDF file from Supabase cloud storage to free up space.'}
+        </p>
+      </div>
+      <div class="flex gap-2.5">
+        <button onclick="executeDeleteFormItem('${mode}', '${id}')" class="flex-1 py-2.5 rounded-xl bg-red-600 hover:bg-red-500 text-white font-bold text-xs shadow">
+          Yes, Delete Permanently
+        </button>
+        <button onclick="closeModal()" class="flex-1 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold text-xs border border-slate-700">
+          Cancel
+        </button>
+      </div>
+    </div>
+  `;
+  document.getElementById('appModal').classList.remove('hidden');
+}
+
+async function executeDeleteFormItem(mode, id) {
+  if (mode === 'template') {
+    const target = formTemplates.find(t => t.id === id);
+    formTemplates = formTemplates.filter(t => t.id !== id);
+    try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
+
+    if (supabaseClient && isOnline) {
+      try {
+        const storagePath = target ? extractFormsStoragePath(target.pdf_url) : `templates/${id}.pdf`;
+        if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
+      } catch (e) {}
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        await supabaseClient.rpc('act_delete_form_template', { p_session_token: token, p_id: id });
+      } catch (e) {}
+    }
+    closeModal();
+    renderAvailableFormsList();
+    showSimpleToast('Template Deleted from App & Supabase', true);
+  } else {
+    const target = formSubmissions.find(s => s.id === id);
+    formSubmissions = formSubmissions.filter(s => s.id !== id);
+    if (typeof window.removeQueuedFormSubmission === 'function') {
+      await window.removeQueuedFormSubmission(id);
+    }
+    try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
+
+    if (supabaseClient && isOnline) {
+      try {
+        const storagePath = target ? extractFormsStoragePath(target.filled_pdf_url) : null;
+        if (storagePath) await supabaseClient.storage.from('forms').remove([storagePath]);
+      } catch (e) {}
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        await supabaseClient.rpc('act_delete_form_submission', { p_session_token: token, p_id: id });
+      } catch (e) {}
+    }
+    closeModal();
+    renderAvailableFormsList();
+    showSimpleToast('Completed Form Deleted from Supabase', true);
+  }
+}
+
+// =========================================================================
+// MULTI-LINE METRICS & PDF WORD-WRAPPING ENGINE
+// =========================================================================
+function getTextareaMetrics(f) {
+  const x = Math.min(Math.max(5, Number(f.x) || 100), 960);
+  const maxAvailW = Math.max(80, 980 - x);
+  const defaultW = Math.min(maxAvailW, Math.max(200, 885 - x));
+  const w = Math.min(maxAvailW, Math.max(80, Number(f.w) > 0 ? Number(f.w) : defaultW));
+  const lineGap = Math.min(120, Math.max(12, Number(f.lineGap) > 0 ? Number(f.lineGap) : 28));
+  const fontSize = Math.min(16, Math.max(7, Number(f.fontSize) > 0 ? Number(f.fontSize) : 9.5));
+  const maxLines = Math.min(30, Math.max(0, Math.round(Number(f.maxLines) || 0)));
+  return { w, lineGap, fontSize, maxLines };
+}
+
+function sanitizeForPdfWinAnsi(raw) {
+  return String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/[\u2018\u2019\u201A\u201B]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u201F]/g, '"')
+    .replace(/[\u2013\u2014]/g, '-')
+    .replace(/\u2026/g, '...')
+    .replace(/\u2022/g, '-')
+    .replace(/\u00A0/g, ' ')
+    .replace(/\t/g, '  ')
+    .replace(/[^\x0A\x20-\x7E\xA0-\xFF]/g, '');
+}
+
+function wrapPdfTextLines(rawText, font, fontSize, maxWidth) {
+  const clean = sanitizeForPdfWinAnsi(rawText).trim();
+  if (!clean) return [];
+  const safeMaxW = Math.max(30, Number(maxWidth) || 200);
+  const paragraphs = clean.split('\n');
+  const lines = [];
+
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      lines.push('');
+      continue;
+    }
+
+    const words = trimmed.split(/\s+/);
+    let currentLine = '';
+
+    for (const word of words) {
+      const candidate = currentLine ? `${currentLine} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, fontSize) <= safeMaxW) {
+        currentLine = candidate;
+        continue;
+      }
+
+      if (currentLine) {
+        lines.push(currentLine);
+        currentLine = '';
+      }
+
+      if (font.widthOfTextAtSize(word, fontSize) <= safeMaxW) {
+        currentLine = word;
+      } else {
+        let chunk = '';
+        for (const ch of word) {
+          if (font.widthOfTextAtSize(chunk + ch, fontSize) <= safeMaxW) {
+            chunk += ch;
+          } else {
+            if (chunk) lines.push(chunk);
+            chunk = ch;
+          }
+        }
+        currentLine = chunk;
+      }
+    }
+
+    if (currentLine) lines.push(currentLine);
+  }
+
+  return lines;
+}
+
+function autoFitWrappedLines(rawText, font, baseFontSize, maxWidth, maxLines) {
+  let size = baseFontSize;
+  let lines = wrapPdfTextLines(rawText, font, size, maxWidth);
+
+  if (maxLines > 0 && lines.length > maxLines) {
+    while (size > 7.0 && lines.length > maxLines) {
+      size = +(size - 0.5).toFixed(1);
+      lines = wrapPdfTextLines(rawText, font, size, maxWidth);
+    }
+  }
+  return { lines, fontSize: size };
+}
+
+// =========================================================================
+// ADMIN TEMPLATE BUILDER: ZOOM, DRAG PINS, MULTI-LINE GUIDES & AI AUTO-SCAN
+// =========================================================================
+function resetTemplateBuilder() {
+  editingTemplateId = null;
+  builderPdfDoc = null;
+  builderPdfBytes = null;
+  builderPdfDataUrl = null;
+  builderCurrentPage = 1;
+  builderTotalPages = 1;
+  builderFields = [];
+  builderZoom = 1.0;
+  document.getElementById('adminPdfTemplateFile').value = '';
+  document.getElementById('adminTemplateTitle').value = '';
+  const modeEl = document.getElementById('adminTemplateEmailMode');
+  if (modeEl) modeEl.value = 'fixed';
+  document.getElementById('adminTemplateEmail').value = '';
+  updateAdminTemplateEmailModeUi();
+  const saveBtn = document.getElementById('btnSaveFormTemplate');
+  if (saveBtn) saveBtn.textContent = '💾 Save & Publish PDF Template';
+  const canvas = document.getElementById('pdfBuilderCanvas');
+  if (canvas) {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+  applyBuilderZoomStyle();
+  renderBuilderPinsAndList();
+}
+
+async function openEditFormTemplate(templateId) {
+  const tpl = formTemplates.find(t => t.id === templateId);
+  if (!tpl) return;
+
+  editingTemplateId = tpl.id;
+  builderPdfDataUrl = tpl.pdf_url;
+  builderFields = JSON.parse(JSON.stringify(tpl.fields || []));
+  builderZoom = 1.0;
+
+  document.getElementById('adminTemplateTitle').value = tpl.title || '';
+  const parsedRouting = parseTemplateEmailRouting(tpl.default_email);
+  const editModeEl = document.getElementById('adminTemplateEmailMode');
+  if (editModeEl) editModeEl.value = parsedRouting.mode;
+  document.getElementById('adminTemplateEmail').value = parsedRouting.email || '';
+  updateAdminTemplateEmailModeUi();
+  const saveBtn = document.getElementById('btnSaveFormTemplate');
+  if (saveBtn) saveBtn.textContent = '💾 Save Updated Pin Locations';
+
+  showFormsSubView('admin_builder');
+  showSimpleToast('Loading PDF for Pin Editing...', false);
+
+  try {
+    const resolvedTplUrl = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(tpl.pdf_url)
+      : tpl.pdf_url;
+    const fetchTpl = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    builderPdfBytes = await fetchTpl(resolvedTplUrl, {}, 45000).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
+      return r.arrayBuffer();
+    });
+    if (window.pdfjsLib) {
+      builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
+      builderTotalPages = builderPdfDoc.numPages;
+      builderCurrentPage = 1;
+      await renderBuilderPdfPage(1);
+    }
+  } catch (err) {
+    showSimpleToast(`Failed to load PDF: ${err.message}`, true);
+  }
+}
+
+async function handleAdminTemplatePdfUpload(event) {
+  const file = event.target.files?.[0];
+  if (!file) return;
+
+  editingTemplateId = null;
+  const saveBtn = document.getElementById('btnSaveFormTemplate');
+  if (saveBtn) saveBtn.textContent = '💾 Save & Publish PDF Template';
+
+  const titleInp = document.getElementById('adminTemplateTitle');
+  if (titleInp && !titleInp.value) {
+    titleInp.value = file.name.replace(/\.pdf$/i, '');
+  }
+
+  builderPdfBytes = await file.arrayBuffer();
+  builderPdfDataUrl = await new Promise(res => {
+    const r = new FileReader();
+    r.onload = e => res(e.target.result);
+    r.readAsDataURL(file);
+  });
+
+  if (window.pdfjsLib) {
+    builderPdfDoc = await window.pdfjsLib.getDocument({ data: builderPdfBytes.slice(0) }).promise;
+    builderTotalPages = builderPdfDoc.numPages;
+    builderCurrentPage = 1;
+    builderFields = [];
+    builderZoom = 1.0;
+    await renderBuilderPdfPage(1);
+  }
+}
+
+async function renderBuilderPdfPage(pageNum) {
+  if (!builderPdfDoc) return;
+  builderCurrentPage = pageNum;
+  document.getElementById('builderPageIndicator').textContent = `P. ${pageNum}/${builderTotalPages}`;
+
+  const page = await builderPdfDoc.getPage(pageNum);
+  const viewport = page.getViewport({ scale: 1.8 });
+  const canvas = document.getElementById('pdfBuilderCanvas');
+  canvas.width = viewport.width;
+  canvas.height = viewport.height;
+  await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+  applyBuilderZoomStyle();
+  renderBuilderPinsAndList();
+}
+
+function adjustBuilderZoom(delta) {
+  builderZoom = Math.min(Math.max(0.5, +(builderZoom + delta).toFixed(2)), 3.0);
+  applyBuilderZoomStyle();
+}
+
+function resetBuilderZoom() {
+  builderZoom = 1.0;
+  applyBuilderZoomStyle();
+}
+
+function applyBuilderZoomStyle() {
+  const canvas = document.getElementById('pdfBuilderCanvas');
+  const ind = document.getElementById('builderZoomIndicator');
+  if (ind) ind.textContent = `${Math.round(builderZoom * 100)}%`;
+  if (!canvas || !canvas.width) return;
+  const displayWidth = Math.round(680 * builderZoom);
+  canvas.style.width = `${displayWidth}px`;
+  canvas.style.height = 'auto';
+}
+
+function changeBuilderPdfPage(delta) {
+  if (!builderPdfDoc) return;
+  const next = builderCurrentPage + delta;
+  if (next >= 1 && next <= builderTotalPages) {
+    renderBuilderPdfPage(next);
+  }
+}
+
+function handlePdfCanvasTap(event) {
+  if (justFinishedPinDrag) {
+    justFinishedPinDrag = false;
+    return;
+  }
+  if (!builderPdfDoc) return showSimpleToast('Upload a Blank PDF First', true);
+  const canvas = document.getElementById('pdfBuilderCanvas');
+  const rect = canvas.getBoundingClientRect();
+  const normX = Math.round(((event.clientX - rect.left) / rect.width) * 1000);
+  const normY = Math.round(((event.clientY - rect.top) / rect.height) * 1000);
+
+  builderFields.push({
+    id: 'fld_' + Date.now() + '_' + Math.random().toString(36).slice(2, 5),
+    page: builderCurrentPage,
+    label: `Field ${builderFields.length + 1}`,
+    type: 'text',
+    required: true,
+    x: Math.min(Math.max(5, normX), 960),
+    y: Math.min(Math.max(10, normY), 990)
+  });
+  renderBuilderPinsAndList();
+}
+
+function startPinDrag(event, fieldId) {
+  event.stopPropagation();
+  if (event.cancelable) event.preventDefault();
+  draggingFieldId = fieldId;
+
+  const canvas = document.getElementById('pdfBuilderCanvas');
+  if (!canvas) return;
+
+  const moveHandler = moveEvt => {
+    if (!draggingFieldId) return;
+    if (moveEvt.cancelable) moveEvt.preventDefault();
+    const rect = canvas.getBoundingClientRect();
+    const clientX = moveEvt.touches ? moveEvt.touches[0].clientX : moveEvt.clientX;
+    const clientY = moveEvt.touches ? moveEvt.touches[0].clientY : moveEvt.clientY;
+
+    const normX = Math.min(Math.max(5, Math.round(((clientX - rect.left) / rect.width) * 1000)), 975);
+    const normY = Math.min(Math.max(10, Math.round(((clientY - rect.top) / rect.height) * 1000)), 990);
+
+    const target = builderFields.find(f => f.id === draggingFieldId);
+    if (target) {
+      target.x = normX;
+      target.y = normY;
+      renderBuilderPinsOnly();
+      const xInp = document.getElementById(`fldX_${target.id}`);
+      const yInp = document.getElementById(`fldY_${target.id}`);
+      if (xInp) xInp.value = normX;
+      if (yInp) yInp.value = normY;
+    }
+  };
+
+  const upHandler = () => {
+    draggingFieldId = null;
+    justFinishedPinDrag = true;
+    setTimeout(() => { justFinishedPinDrag = false; }, 120);
+    window.removeEventListener('mousemove', moveHandler);
+    window.removeEventListener('mouseup', upHandler);
+    window.removeEventListener('touchmove', moveHandler);
+    window.removeEventListener('touchend', upHandler);
+  };
+
+  window.addEventListener('mousemove', moveHandler, { passive: false });
+  window.addEventListener('mouseup', upHandler);
+  window.addEventListener('touchmove', moveHandler, { passive: false });
+  window.addEventListener('touchend', upHandler);
+}
+
+async function aiAutoDetectPdfFormFields() {
+  if (!builderPdfDoc) return showSimpleToast('Upload a Blank PDF First', true);
+  const btn = document.getElementById('btnAiScanFormFields');
+  btn.disabled = true;
+  btn.textContent = 'Scanning Blank Spaces with Gemini AI...';
+
+  const canvas = document.getElementById('pdfBuilderCanvas');
+  const base64Img = scaleCanvasMax(canvas, 1600).toDataURL('image/jpeg', 0.88).split(',')[1];
+
+  const prompt = `You are a precision PDF form coordinate mapper. Examine this form page and detect every writable blank line, cell, multi-line ruled section, or signature line.
+CRITICAL PLACEMENT RULES SO TEXT NEVER OVERLAPS PRINTED LABELS:
+1. NEVER place "x" on top of printed label words (such as "JOB NAME", "CITY", "STATE", "Labor hrs:", "Date:").
+2. For "Label: _________" lines, place "x" in the BLANK WHITE SPACE strictly to the RIGHT of the label/colon (at least 15 to 25 units after the colon), and place "y" directly on the horizontal line baseline.
+3. For multi-line ruled sections ("textarea", e.g., "Describe the incident in detail" followed by multiple blank horizontal lines), place "x" at the LEFT start of the FIRST ruled line, "y" directly ON the FIRST ruled line baseline, "w" as the horizontal width of the ruled line (0-1000), "lineGap" as the vertical spacing between consecutive ruled lines (0-1000, typically 24-35), and "maxLines" as the count of ruled lines.
+4. For boxed cells where a small caption sits at the bottom-left, place "y" in the open white space above that small caption.
+Scale "x" and "w" (0=left edge, 1000=right edge) and "y" and "lineGap" (0=top edge, 1000=bottom edge).
+Choose "type" from: ["text", "date", "job", "employee", "checkbox", "signature", "textarea"].
+Return ONLY valid JSON:
+{
+  "fields": [
+    { "label": "Job Name", "type": "job", "x": 185, "y": 388, "required": true },
+    { "label": "Incident Description", "type": "textarea", "x": 118, "y": 585, "w": 765, "lineGap": 29, "maxLines": 7, "required": true }
+  ]
+}`;
+
+  const res = await callGeminiWithFallback({
+    contents: [{
+      role: 'user',
+      parts: [
+        { text: prompt },
+        { inlineData: { mimeType: 'image/jpeg', data: base64Img } }
+      ]
+    }],
+    generationConfig: { temperature: 0, responseMimeType: 'application/json' }
+  });
+
+  btn.disabled = false;
+  btn.textContent = '✨ AI Auto-Detect Inputs on This Page';
+
+  if (!res.ok) return showSimpleToast(`AI Scan Error: ${res.errorReason}`, true);
+
+  try {
+    const rawText = (res.data?.candidates?.[0]?.content?.parts || []).filter(p => !p.thought && p.text).map(p => p.text).join('\n');
+    const cleaned = rawText.replace(/```json|```/gi, '').trim();
+    const parsed = JSON.parse(cleaned.match(/\{[\s\S]*\}/)?.[0] || cleaned);
+    if (Array.isArray(parsed.fields) && parsed.fields.length) {
+      builderFields = builderFields.filter(f => f.page !== builderCurrentPage);
+      parsed.fields.forEach((f, idx) => {
+        const type = ['text', 'date', 'job', 'employee', 'checkbox', 'signature', 'textarea'].includes(f.type) ? f.type : 'text';
+        const fieldObj = {
+          id: 'fld_' + Date.now() + '_' + idx,
+          page: builderCurrentPage,
+          label: f.label || `Field ${idx + 1}`,
+          type,
+          required: f.required !== false,
+          x: Math.min(Math.max(10, Math.round(Number(f.x) || 150)), 960),
+          y: Math.min(Math.max(10, Math.round(Number(f.y) || 150)), 985)
+        };
+        if (type === 'textarea') {
+          if (Number(f.w) > 0) fieldObj.w = Math.min(950, Math.max(100, Math.round(Number(f.w))));
+          if (Number(f.lineGap) > 0) fieldObj.lineGap = Math.min(100, Math.max(12, Math.round(Number(f.lineGap))));
+          if (Number(f.maxLines) > 0) fieldObj.maxLines = Math.min(30, Math.max(2, Math.round(Number(f.maxLines))));
+        }
+        builderFields.push(fieldObj);
+      });
+      renderBuilderPinsAndList();
+      showSimpleToast(`Mapped ${parsed.fields.length} Fields — Drag any pin to fine-tune!`, false);
+    } else {
+      showSimpleToast('No fields detected — tap on the PDF to add manually', true);
+    }
+  } catch (e) {
+    showSimpleToast('Could not parse AI fields — tap PDF to add manually', true);
+  }
+}
+
+function renderBuilderPinsOnly() {
+  const overlay = document.getElementById('pdfOverlayPinsContainer');
+  if (!overlay) return;
+  const pageFields = builderFields.filter(f => f.page === builderCurrentPage);
+  const fontPx = Math.max(9, Math.round(10.5 * (builderZoom || 1)));
+
+  overlay.innerHTML = pageFields.map(f => {
+    const globalIdx = builderFields.indexOf(f) + 1;
+    const safeLabel = (f.label || `Field ${globalIdx}`).replace(/"/g, '&quot;');
+
+    if (f.type === 'signature') {
+      return `
+        <div
+          onmousedown="startPinDrag(event, '${f.id}')"
+          ontouchstart="startPinDrag(event, '${f.id}')"
+          style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; width:18%; height:4.2%; transform:translateY(-70%); font-size:${fontPx}px;"
+          title="Drag to move #${globalIdx} ${safeLabel}"
+          class="pointer-events-auto cursor-move select-none flex items-center justify-center rounded border-2 border-dashed border-indigo-500 bg-indigo-500/15 hover:bg-indigo-500/30 text-indigo-950 font-bold shadow-sm overflow-hidden whitespace-nowrap px-1"
+        >
+          <span class="px-1 py-0.2 rounded bg-indigo-600 text-white text-[9px] mr-1 shrink-0">#${globalIdx}</span>
+          <span class="truncate italic">✍ ${safeLabel}</span>
+        </div>`;
+    }
+
+    if (f.type === 'checkbox') {
+      return `
+        <div
+          onmousedown="startPinDrag(event, '${f.id}')"
+          ontouchstart="startPinDrag(event, '${f.id}')"
+          style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; transform:translateY(-85%); font-size:${fontPx}px;"
+          title="Drag to move #${globalIdx} ${safeLabel}"
+          class="pointer-events-auto cursor-move select-none inline-flex items-center gap-1 px-1 py-0.5 rounded border-2 border-emerald-600 bg-emerald-500/20 hover:bg-emerald-500/35 text-slate-900 font-extrabold shadow-sm whitespace-nowrap"
+        >
+          <span>✓</span>
+          <span class="px-1 rounded bg-emerald-700 text-white text-[9px]">#${globalIdx}</span>
+        </div>`;
+    }
+
+    if (f.type === 'textarea') {
+      const m = getTextareaMetrics(f);
+      const previewLines = m.maxLines > 0 ? Math.min(m.maxLines, 14) : 5;
+      const totalSpanY = Math.max(1, (previewLines - 1) * m.lineGap);
+      const guideLinesHtml = Array.from({ length: previewLines }, (_, i) => {
+        const pctTop = previewLines > 1 ? (i / (previewLines - 1)) * 100 : 0;
+        const borderCls = i === 0
+          ? 'border-b-2 border-emerald-600'
+          : 'border-b border-dashed border-emerald-600/80';
+        return `<div style="position:absolute; left:0; right:0; top:${pctTop}%; height:0;" class="${borderCls}">
+          <span style="position:absolute; right:2px; bottom:1px; font-size:8px;" class="font-mono font-bold text-emerald-800/90 bg-white/70 px-0.5 rounded">L${i + 1}</span>
+        </div>`;
+      }).join('');
+
+      return `
+        <div
+          onmousedown="startPinDrag(event, '${f.id}')"
+          ontouchstart="startPinDrag(event, '${f.id}')"
+          style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; width:${m.w / 10}%; height:${totalSpanY / 10}%; font-size:${fontPx}px;"
+          title="Drag so L1 sits on the first printed line, then adjust Width & Line Spacing below"
+          class="pointer-events-auto cursor-move select-none border-x border-dashed border-emerald-600/70 bg-emerald-400/10 hover:bg-emerald-400/20"
+        >
+          <div style="position:absolute; left:-1px; bottom:100%;" class="inline-flex items-baseline gap-1 px-1.5 py-0.5 rounded-t bg-emerald-700 text-white font-bold whitespace-nowrap shadow-sm">
+            <span class="font-mono text-[9px]">#${globalIdx}</span>
+            <span class="text-[10px]">${safeLabel}</span>
+          </div>
+          ${guideLinesHtml}
+        </div>`;
+    }
+
+    return `
+      <div
+        onmousedown="startPinDrag(event, '${f.id}')"
+        ontouchstart="startPinDrag(event, '${f.id}')"
+        style="position:absolute; left:${f.x / 10}%; top:${f.y / 10}%; transform:translateY(-100%); font-size:${fontPx}px; line-height:1.15;"
+        title="Drag to move #${globalIdx} ${safeLabel} (Bottom-left corner = exact text start)"
+        class="pointer-events-auto cursor-move select-none inline-flex items-baseline gap-1 px-1 pt-0.5 pb-0 rounded-t border-b-2 border-l-2 border-emerald-600 bg-emerald-400/20 hover:bg-emerald-400/35 text-slate-900 font-bold whitespace-nowrap"
+      >
+        <span class="px-1 rounded bg-emerald-700 text-white text-[9px] font-mono leading-tight shrink-0">#${globalIdx}</span>
+        <span class="tracking-tight">${safeLabel}</span>
+      </div>`;
+  }).join('');
+}
+
+function nudgeBuilderField(id, key, delta, min, max) {
+  const target = builderFields.find(f => f.id === id);
+  if (!target) return;
+  const m = getTextareaMetrics(target);
+  const current = target[key] !== undefined && target[key] !== null ? Number(target[key]) : (m[key] ?? 0);
+  const next = +(Math.min(max, Math.max(min, current + delta))).toFixed(1);
+  target[key] = next;
+  const inp = document.getElementById(`fld_${key}_${id}`);
+  if (inp) inp.value = next;
+  renderBuilderPinsOnly();
+}
+
+function renderBuilderPinsAndList() {
+  const listEl = document.getElementById('adminMappedFieldsList');
+  const badgeEl = document.getElementById('builderFieldCountBadge');
+  if (!listEl) return;
+
+  if (badgeEl) badgeEl.textContent = `${builderFields.length} field(s)`;
+  renderBuilderPinsOnly();
+
+  listEl.innerHTML = builderFields.map((f, idx) => {
+    const isMulti = f.type === 'textarea';
+    const m = isMulti ? getTextareaMetrics(f) : null;
+
+    return `
+      <div class="p-2.5 rounded-xl bg-slate-900 border ${isMulti ? 'border-emerald-500/40' : 'border-slate-700'} space-y-2 text-xs">
+        <div class="flex items-center justify-between gap-2">
+          <span class="font-mono font-bold text-emerald-400">#${idx + 1} (Page ${f.page})</span>
+          <div class="flex items-center gap-2">
+            <label class="flex items-center gap-1 text-[11px] text-slate-300">
+              <input type="checkbox" ${f.required ? 'checked' : ''} onchange="updateBuilderField('${f.id}', 'required', this.checked)" /> Req
+            </label>
+            <button type="button" onclick="removeBuilderField('${f.id}')" class="text-red-400 hover:text-red-300 font-bold px-1.5">✕</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-5 gap-1.5">
+          <input type="text" value="${(f.label || '').replace(/"/g, '&quot;')}" oninput="updateBuilderField('${f.id}', 'label', this.value)" class="col-span-3 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-white font-semibold" placeholder="Field Label" />
+          <select onchange="updateBuilderField('${f.id}', 'type', this.value)" class="col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-indigo-300 font-semibold">
+            <option value="text" ${f.type === 'text' ? 'selected' : ''}>Text Input</option>
+            <option value="date" ${f.type === 'date' ? 'selected' : ''}>Date</option>
+            <option value="job" ${f.type === 'job' ? 'selected' : ''}>Sage Job List</option>
+            <option value="employee" ${f.type === 'employee' ? 'selected' : ''}>Employee Name</option>
+            <option value="checkbox" ${f.type === 'checkbox' ? 'selected' : ''}>Checkbox (✓)</option>
+            <option value="signature" ${f.type === 'signature' ? 'selected' : ''}>Signature Pad</option>
+            <option value="textarea" ${f.type === 'textarea' ? 'selected' : ''}>Multi-line Note</option>
+          </select>
+        </div>
+
+        <div class="grid grid-cols-2 gap-2 pt-1">
+          <div class="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+            <span class="text-[10px] font-mono text-slate-400">X:</span>
+            <input type="number" id="fldX_${f.id}" min="0" max="1000" value="${f.x}" oninput="updateBuilderField('${f.id}', 'x', Number(this.value))" class="w-full bg-transparent text-right font-mono font-bold text-emerald-400 focus:outline-none" />
+          </div>
+          <div class="flex items-center gap-1.5 bg-slate-950 border border-slate-800 rounded-lg px-2 py-1">
+            <span class="text-[10px] font-mono text-slate-400">Y:</span>
+            <input type="number" id="fldY_${f.id}" min="0" max="1000" value="${f.y}" oninput="updateBuilderField('${f.id}', 'y', Number(this.value))" class="w-full bg-transparent text-right font-mono font-bold text-emerald-400 focus:outline-none" />
+          </div>
+        </div>
+
+        ${isMulti ? `
+          <div class="p-2 rounded-lg bg-slate-950/90 border border-emerald-500/30 space-y-2">
+            <div class="text-[10px] font-bold uppercase tracking-wider text-emerald-400">
+              Multi-Line Wrapping & Ruled Line Alignment
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div class="space-y-1">
+                <span class="block text-[10px] text-slate-400">Box Width (0–1000)</span>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'w', -15, 80, 960)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_w_${f.id}" min="80" max="960" value="${m.w}" oninput="updateBuilderField('${f.id}', 'w', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-emerald-300 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'w', 15, 80, 960)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                </div>
+              </div>
+              <div class="space-y-1">
+                <span class="block text-[10px] text-slate-400">Line Spacing (L1→L2)</span>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'lineGap', -1, 12, 120)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_lineGap_${f.id}" min="12" max="120" value="${m.lineGap}" oninput="updateBuilderField('${f.id}', 'lineGap', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-emerald-300 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'lineGap', 1, 12, 120)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                </div>
+              </div>
+              <div class="space-y-1">
+                <span class="block text-[10px] text-slate-400">Font Size (pt)</span>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'fontSize', -0.5, 7, 16)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_fontSize_${f.id}" step="0.5" min="7" max="16" value="${m.fontSize}" oninput="updateBuilderField('${f.id}', 'fontSize', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-slate-200 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'fontSize', 0.5, 7, 16)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                </div>
+              </div>
+              <div class="space-y-1">
+                <span class="block text-[10px] text-slate-400">Printed Lines (0=auto)</span>
+                <div class="flex items-center gap-1">
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'maxLines', -1, 0, 30)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">−</button>
+                  <input type="number" id="fld_maxLines_${f.id}" min="0" max="30" value="${m.maxLines}" oninput="updateBuilderField('${f.id}', 'maxLines', Number(this.value))" class="w-full h-7 bg-slate-900 border border-slate-700 rounded text-center font-mono font-bold text-slate-200 text-[11px]" />
+                  <button type="button" onclick="nudgeBuilderField('${f.id}', 'maxLines', 1, 0, 30)" class="w-7 h-7 rounded bg-slate-800 hover:bg-slate-700 text-white font-bold">+</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        ` : ''}
+      </div>
+    `;
+  }).join('') || `<p class="text-xs text-slate-500 py-2">Tap on the PDF preview or click AI Auto-Detect to add inputs.</p>`;
+}
+
+function updateBuilderField(id, key, val) {
+  const target = builderFields.find(f => f.id === id);
+  if (!target) return;
+  target[key] = val;
+  if (key === 'type' && val === 'textarea') {
+    const m = getTextareaMetrics(target);
+    if (!target.w) target.w = m.w;
+    if (!target.lineGap) target.lineGap = m.lineGap;
+    if (!target.fontSize) target.fontSize = m.fontSize;
+    renderBuilderPinsAndList();
+    return;
+  }
+  if (['label', 'x', 'y', 'w', 'lineGap', 'fontSize', 'maxLines'].includes(key)) {
+    renderBuilderPinsOnly();
+  } else {
+    renderBuilderPinsAndList();
+  }
+}
+
+function removeBuilderField(id) {
+  builderFields = builderFields.filter(f => f.id !== id);
+  renderBuilderPinsAndList();
+}
+
+async function saveAdminPdfTemplate() {
+  const title = document.getElementById('adminTemplateTitle').value.trim();
+  const emailMode = (document.getElementById('adminTemplateEmailMode')?.value || 'fixed');
+  const rawEmail = document.getElementById('adminTemplateEmail').value.trim();
+  const defaultEmail = serializeTemplateEmailRouting(emailMode, rawEmail);
+  if (!builderPdfDataUrl || !title) {
+    return showSimpleToast('Upload a PDF and enter a Form Title', true);
+  }
+  if (!builderFields.length) {
+    return showSimpleToast('Add at least 1 input field to the PDF', true);
+  }
+
+  const btn = document.getElementById('btnSaveFormTemplate');
+  btn.disabled = true;
+  btn.textContent = 'Saving Template to Cloud...';
+
+  const tplId = editingTemplateId || ('tpl_' + Date.now());
+  let storedPdfUrl = builderPdfDataUrl;
+
+  if (supabaseClient && isOnline && builderPdfDataUrl.startsWith('data:')) {
+    try {
+      const res = await fetch(builderPdfDataUrl);
+      const blob = await res.blob();
+      const path = `templates/${tplId}.pdf`;
+      const { error } = await supabaseClient.storage.from('forms').upload(path, blob, { contentType: 'application/pdf', upsert: true });
+      if (!error) {
+        const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(path);
+        if (pub?.publicUrl) storedPdfUrl = pub.publicUrl;
+      }
+    } catch (e) {}
+  }
+
+  const updatedTemplate = {
+    id: tplId,
+    title,
+    default_email: defaultEmail || null,
+    pdf_url: storedPdfUrl,
+    fields: builderFields,
+    created_at: new Date().toISOString()
+  };
+
+  const existingIdx = formTemplates.findIndex(t => t.id === tplId);
+  if (existingIdx >= 0) {
+    formTemplates[existingIdx] = updatedTemplate;
+  } else {
+    formTemplates.unshift(updatedTemplate);
+  }
+  try { localStorage.setItem('fieldops_form_templates', JSON.stringify(formTemplates)); } catch (e) {}
+
+  if (supabaseClient && isOnline) {
+    try {
+      const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+      await supabaseClient.rpc('act_upsert_form_template', { p_session_token: token, p_template: updatedTemplate });
+    } catch (e) {}
+  }
+
+  btn.disabled = false;
+  btn.textContent = '💾 Save & Publish PDF Template';
+  resetTemplateBuilder();
+  showFormsSubView('list');
+  renderAvailableFormsList();
+  showSimpleToast('Form Template Saved!', false);
+}
+
+// =========================================================================
+// CREW FORM FILLER, TOUCH SIGNATURE PAD & PDF-LIB GENERATOR + AUTO-EMAILER
+// =========================================================================
+function cleanupSignaturePads() {
+  Object.values(signaturePads).forEach(pad => {
+    if (pad && typeof pad.destroy === 'function') pad.destroy();
+  });
+  signaturePads = {};
+}
+
+function openFormFiller(templateId) {
+  const tpl = formTemplates.find(t => t.id === templateId);
+  if (!tpl) return;
+  activeFillerTemplate = tpl;
+  cleanupSignaturePads();
+
+  const resumeId = draftState.pendingResumeDraftId;
+  draftState.pendingResumeDraftId = null;
+  draftState.activeTemplateId = String(templateId);
+
+  document.getElementById('fillerFormTitle').textContent = tpl.title;
+  const openRouting = parseTemplateEmailRouting(tpl.default_email);
+  document.getElementById('fillerRecipientEmail').value = openRouting.email || '';
+  applyFillerEmailRoutingForJob('');
+
+  const emp = state.employees.find(e => e.id === activeCrewEmployeeId);
+  const currentEmpName = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : '');
+  const todayIso = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
+  const nlId = getPdfNotListedJobId();
+
+  const jobOptions =
+    `<option value="">-- Select Job --</option>` +
+    state.jobs.map(j => `<option value="${escapeFormHtml(j.name)}">${escapeFormHtml(j.name)}</option>`).join('') +
+    `<option value="${escapeFormHtml(nlId)}">Not Listed</option>`;
+
+  const container = document.getElementById('fillerDynamicInputs');
+  container.innerHTML = (tpl.fields || []).map(f => {
+    const reqBadge = f.required ? `<span class="text-emerald-400">*</span>` : '';
+    if (f.type === 'date') {
+      return `
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <input type="date" id="fill_${f.id}" value="${todayIso}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+        </div>`;
+    }
+    if (f.type === 'employee') {
+      return `
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <input type="text" id="fill_${f.id}" value="${escapeFormHtml(currentEmpName)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white font-semibold" />
+        </div>`;
+    }
+    if (f.type === 'job') {
+      return `
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <select id="fill_${f.id}" onchange="handleFillerJobSelectChange('${f.id}')" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white">
+            ${jobOptions}
+          </select>
+          <div id="fill_custom_wrap_${f.id}" class="hidden mt-2">
+            <input type="text" id="fill_custom_${f.id}" placeholder="Enter Job Name..."
+              class="w-full bg-slate-900 border border-emerald-500/60 rounded-xl px-3 py-2.5 text-xs text-white font-semibold focus:outline-none focus:border-emerald-400" />
+          </div>
+        </div>`;
+    }
+    if (f.type === 'checkbox') {
+      return `
+        <label class="flex items-center justify-between p-3 rounded-xl bg-slate-900 border border-slate-700 cursor-pointer">
+          <span class="text-xs font-bold text-white">${escapeFormHtml(f.label)}</span>
+          <input type="checkbox" id="fill_${f.id}" class="w-5 h-5 accent-emerald-500 rounded" />
+        </label>`;
+    }
+    if (f.type === 'textarea') {
+      return `
+        <div>
+          <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+          <textarea id="fill_${f.id}" rows="5" placeholder="Enter ${escapeFormHtml(f.label)}..." class="w-full bg-slate-900 border border-slate-700 rounded-xl p-3 text-xs text-white leading-relaxed"></textarea>
+        </div>`;
+    }
+    if (f.type === 'signature') {
+      return `
+        <div class="space-y-1.5">
+          <div class="flex items-center justify-between">
+            <label class="text-xs font-bold text-emerald-300">${escapeFormHtml(f.label)} (Sign in box below) ${reqBadge}</label>
+            <button type="button" onclick="clearSignaturePad('${f.id}')" class="text-[11px] text-slate-400 hover:text-white underline">Clear Signature</button>
+          </div>
+          <div class="bg-white rounded-xl overflow-hidden border-2 border-slate-600">
+            <canvas id="sigCanvas_${f.id}" width="500" height="150" class="w-full h-32 touch-none cursor-crosshair"></canvas>
+          </div>
+        </div>`;
+    }
+    return `
+      <div>
+        <label class="block text-xs font-bold text-slate-300 mb-1">${escapeFormHtml(f.label)} ${reqBadge}</label>
+        <input type="text" id="fill_${f.id}" placeholder="Enter ${escapeFormHtml(f.label)}" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2.5 text-xs text-white" />
+      </div>`;
+  }).join('');
+
+  showFormsSubView('filler');
+  bindFillerAutosaveListeners();
+
+  // Initialize signature pads immediately, capture baseline, then restore draft if resuming
+  (tpl.fields || []).filter(f => f.type === 'signature').forEach(f => initSignaturePad(f.id));
+
+  const fillerEl = getFillerContainerEl();
+  const initControls = captureDraftControls(fillerEl);
+  draftState.initialSnapshotJson = JSON.stringify({ values: initControls.values, canvases: {} });
+
+  if (resumeId) {
+    const draft = getDraftById(resumeId);
+    if (draft) {
+      draftState.activeDraftId = draft.id;
+      restoreDraftIntoFiller(draft);
+      updateFillerDraftBanner(draft);
+      showSimpleToast(`Resumed draft: ${draft.templateTitle}`, false);
+    } else {
+      draftState.activeDraftId = null;
+      updateFillerDraftBanner(null);
+    }
+  } else {
+    draftState.activeDraftId = null;
+    updateFillerDraftBanner(null);
+  }
+}
+
+function initSignaturePad(fieldId) {
+  const canvas = document.getElementById(`sigCanvas_${fieldId}`);
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  ctx.strokeStyle = '#0f172a';
+  ctx.lineWidth = 2.6;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  let drawing = false;
+  let hasInk = false;
+
+  const getPos = e => {
+    const r = canvas.getBoundingClientRect();
+    const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+    const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+    return {
+      x: ((clientX - r.left) / r.width) * canvas.width,
+      y: ((clientY - r.top) / r.height) * canvas.height
+    };
+  };
+
+  const start = e => {
+    e.preventDefault();
+    drawing = true;
+    hasInk = true;
+    const p = getPos(e);
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+  };
+  const move = e => {
+    if (!drawing) return;
+    e.preventDefault();
+    const p = getPos(e);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  };
+  const end = () => {
+    if (!drawing) return;
+    drawing = false;
+    scheduleFormDraftAutosave();
+  };
+
+  canvas.addEventListener('mousedown', start);
+  canvas.addEventListener('mousemove', move);
+  window.addEventListener('mouseup', end);
+  canvas.addEventListener('touchstart', start, { passive: false });
+  canvas.addEventListener('touchmove', move, { passive: false });
+  canvas.addEventListener('touchend', end);
+
+  signaturePads[fieldId] = {
+    canvas,
+    hasInk: () => hasInk,
+    loadDataUrl: (dataUrl) => {
+      if (!dataUrl) return;
+      hasInk = true;
+      const img = new Image();
+      img.onload = () => {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+      };
+      img.src = dataUrl;
+    },
+    clear: () => {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      hasInk = false;
+      scheduleFormDraftAutosave();
+    },
+    destroy: () => {
+      window.removeEventListener('mouseup', end);
+    }
+  };
+}
+
+function clearSignaturePad(fieldId) {
+  if (signaturePads[fieldId]) signaturePads[fieldId].clear();
+}
+
+async function generateAndSendFilledPdf(mode) {
+  if (!activeFillerTemplate || !window.PDFLib) return;
+
+  const fields = activeFillerTemplate.fields || [];
+  const answers = {};
+  let detectedJobName = '';
+
+  for (const f of fields) {
+    if (f.type === 'signature') {
+      const pad = signaturePads[f.id];
+      if (f.required && (!pad || !pad.hasInk())) {
+        return showSimpleToast(`Signature Required: ${f.label}`, true);
+      }
+      answers[f.label] = '[Signed]';
+    } else if (f.type === 'checkbox') {
+      const el = document.getElementById(`fill_${f.id}`);
+      answers[f.label] = el && el.checked ? 'Yes' : 'No';
+    } else if (f.type === 'job') {
+      const val = getFillerJobFieldValue(f.id);
+      if (f.required && !val) {
+        return showSimpleToast(`Required Field: ${f.label}`, true);
+      }
+      answers[f.label] = val;
+      if (val) detectedJobName = val;
+    } else {
+      const el = document.getElementById(`fill_${f.id}`);
+      const val = el ? el.value.trim() : '';
+      if (f.required && !val) {
+        return showSimpleToast(`Required Field: ${f.label}`, true);
+      }
+      answers[f.label] = val;
+    }
+  }
+
+  const recipientEmail = document.getElementById('fillerRecipientEmail').value.trim();
+  if (mode === 'share_or_email' && !recipientEmail) {
+    return showSimpleToast('Enter a Recipient Email Address', true);
+  }
+
+  const btn = document.getElementById('btnGenerateAndEmailPdf');
+  btn.disabled = true;
+  btn.textContent = mode === 'share_or_email'
+    ? 'Stamping PDF & Emailing in Background...'
+    : 'Stamping & Saving PDF...';
+
+  try {
+    const resolvedFillerUrl = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(activeFillerTemplate.pdf_url)
+      : activeFillerTemplate.pdf_url;
+    const fetchFiller = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const existingPdfBytes = await fetchFiller(resolvedFillerUrl, {}, 45000).then(r => {
+      if (!r.ok) throw new Error(`HTTP ${r.status} ${r.statusText || ''}`.trim());
+      return r.arrayBuffer();
+    });
+    const pdfDoc = await window.PDFLib.PDFDocument.load(existingPdfBytes);
+    const font = await pdfDoc.embedFont(window.PDFLib.StandardFonts.HelveticaBold);
+    const pages = pdfDoc.getPages();
+
+    for (const f of fields) {
+      const pageIdx = Math.max(0, Math.min((f.page || 1) - 1, pages.length - 1));
+      const page = pages[pageIdx];
+      const { width, height } = page.getSize();
+
+      const pdfX = (f.x / 1000) * width;
+      const pdfY = height - ((f.y / 1000) * height);
+
+      if (f.type === 'signature') {
+        const pad = signaturePads[f.id];
+        if (pad && pad.hasInk()) {
+          const pngDataUrl = pad.canvas.toDataURL('image/png');
+          const pngImage = await pdfDoc.embedPng(pngDataUrl);
+          page.drawImage(pngImage, {
+            x: pdfX,
+            y: Math.max(10, pdfY - 22),
+            width: 115,
+            height: 32
+          });
+        }
+      } else if (f.type === 'checkbox') {
+        const el = document.getElementById(`fill_${f.id}`);
+        if (el && el.checked) {
+          page.drawText('X', { x: pdfX, y: pdfY - 2, size: 11, font });
+        }
+      } else if (f.type === 'textarea') {
+        const el = document.getElementById(`fill_${f.id}`);
+        const textVal = el ? el.value.trim() : '';
+        if (textVal) {
+          const m = getTextareaMetrics(f);
+          const boxWidthPts = Math.min((m.w / 1000) * width, Math.max(40, width - pdfX - 18));
+          const lineStepPts = (m.lineGap / 1000) * height;
+          const fitted = autoFitWrappedLines(textVal, font, m.fontSize, boxWidthPts, m.maxLines);
+
+          fitted.lines.forEach((lineText, idx) => {
+            if (!lineText) return;
+            const lineY = pdfY + 1.5 - (idx * lineStepPts);
+            if (lineY < 10) return;
+            page.drawText(lineText, {
+              x: pdfX,
+              y: lineY,
+              size: fitted.fontSize,
+              font
+            });
+          });
+        }
+      } else {
+        const rawVal = f.type === 'job'
+          ? getFillerJobFieldValue(f.id)
+          : (document.getElementById(`fill_${f.id}`)?.value.trim() || '');
+        const textVal = sanitizeForPdfWinAnsi(rawVal).replace(/\n+/g, ' ');
+        if (textVal) {
+          const rightPad = pdfX < width * 0.7 ? 42 : 18;
+          const maxW = Math.max(40, width - pdfX - rightPad);
+          let size = Number(f.fontSize) > 0 ? Number(f.fontSize) : 9.5;
+          while (size > 7.0 && font.widthOfTextAtSize(textVal, size) > maxW) {
+            size = +(size - 0.5).toFixed(1);
+          }
+          page.drawText(textVal, {
+            x: pdfX,
+            y: pdfY + 1.5,
+            size,
+            font,
+            maxWidth: maxW,
+            lineHeight: size + 2.5
+          });
+        }
+      }
+    }
+
+    const pdfBytes = await pdfDoc.save();
+    const pdfBlob = new Blob([pdfBytes], { type: 'application/pdf' });
+    const localDateStamp = typeof window.getLocalIsoDate === 'function' ? window.getLocalIsoDate() : new Date().toLocaleDateString('en-CA');
+    const safeFileName = `${activeFillerTemplate.title.replace(/[^a-zA-Z0-9_-]/g, '_')}_${localDateStamp}.pdf`;
+
+    const subId = 'sub_' + Date.now();
+    const storagePath = `completed/${subId}_${safeFileName}`;
+    let publicPdfUrl = null;
+    let uploadedToCloud = false;
+    let savedToDb = false;
+
+    if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+      try {
+        const { error } = await supabaseClient.storage.from('forms').upload(storagePath, pdfBlob, { contentType: 'application/pdf', upsert: true });
+        if (!error) {
+          const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(storagePath);
+          publicPdfUrl = pub?.publicUrl || null;
+          uploadedToCloud = true;
+        }
+      } catch (e) {}
+    }
+
+    const emp = (state.employees || []).find(e => e.id === activeCrewEmployeeId);
+    const submitterName = emp ? emp.full_name : (currentRole === 'admin' ? 'Administrator' : 'Crew Member');
+
+    const submissionRecord = {
+      id: subId,
+      template_id: activeFillerTemplate.id,
+      template_title: activeFillerTemplate.title,
+      submitted_by: submitterName,
+      recipient_email: recipientEmail || null,
+      job_name: detectedJobName || null,
+      filled_pdf_url: publicPdfUrl,
+      answers,
+      created_at: new Date().toISOString()
+    };
+
+    formSubmissions.unshift(submissionRecord);
+    try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
+    if (typeof supabaseClient !== 'undefined' && supabaseClient && isOnline) {
+      try {
+        const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+        const { data: subRes, error: subErr } = await supabaseClient.rpc('act_insert_form_submission', { p_session_token: token, p_submission: submissionRecord });
+        if (!subErr && (!subRes || subRes.ok !== false)) savedToDb = true;
+      } catch (e) {}
+    }
+
+    const buildFormEmailPayload = (pdfUrlForBody, pdfBase64Str) => {
+      const summaryRows = Object.entries(answers)
+        .map(([k, v]) => `<tr><td style="padding:4px 8px;border:1px solid #cbd5e1;font-weight:bold;">${escapeFormHtml(k)}</td><td style="padding:4px 8px;border:1px solid #cbd5e1;">${escapeFormHtml(v)}</td></tr>`)
+        .join('');
+      const emailSubject = `${activeFillerTemplate.title}${detectedJobName ? ' — ' + detectedJobName : ''} (${submitterName})`;
+      const htmlBody = `
+        <div style="font-family:Arial,sans-serif;font-size:13px;color:#0f172a;">
+          <h3 style="margin:0 0 8px 0;color:#059669;">ACT Completed Field Form: ${escapeFormHtml(activeFillerTemplate.title)}</h3>
+          <p style="margin:0 0 12px 0;">
+            <strong>Submitted By:</strong> ${escapeFormHtml(submitterName)}<br>
+            ${detectedJobName ? `<strong>Job:</strong> ${escapeFormHtml(detectedJobName)}<br>` : ''}
+            <strong>Date:</strong> ${new Date().toLocaleString()}<br>
+            ${pdfUrlForBody ? `<strong>Cloud PDF Link:</strong> <a href="${pdfUrlForBody}">View / Download PDF</a>` : ''}
+          </p>
+          <table style="border-collapse:collapse;width:100%;max-width:540px;font-size:12px;">
+            ${summaryRows}
+          </table>
+          <p style="margin-top:12px;font-size:11px;color:#64748b;">The signed PDF copy (${escapeFormHtml(safeFileName)}) is attached to this email.</p>
+        </div>
+      `;
+      return {
+        recipientEmail,
+        subject: emailSubject,
+        body: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}. Signed PDF is attached.`,
+        htmlBody,
+        fileName: safeFileName,
+        pdfBase64: pdfBase64Str,
+        senderName: 'ACT Field Forms'
+      };
+    };
+
+    if (mode === 'download_only') {
+      const blobUrl = URL.createObjectURL(pdfBlob);
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = safeFileName;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      if (!uploadedToCloud || !savedToDb) {
+        await window.enqueueOfflineFormSubmission?.({
+          id: subId,
+          storagePath,
+          safeFileName,
+          pdfBytes: new Uint8Array(pdfBytes),
+          submissionRecord,
+          emailPayload: null,
+          needsUpload: !uploadedToCloud,
+          needsDb: !savedToDb,
+          needsEmail: false
+        });
+        showSimpleToast('PDF Downloaded! Cloud backup queued for next reconnect.', false);
+      } else {
+        showSimpleToast('Completed PDF Downloaded!', false);
+      }
+    } else if (!isOnline) {
+      const pdfBase64 = uint8ToBase64(pdfBytes);
+      await window.enqueueOfflineFormSubmission?.({
+        id: subId,
+        storagePath,
+        safeFileName,
+        pdfBytes: new Uint8Array(pdfBytes),
+        submissionRecord,
+        emailPayload: recipientEmail ? buildFormEmailPayload(null, pdfBase64) : null,
+        needsUpload: true,
+        needsDb: true,
+        needsEmail: Boolean(recipientEmail)
+      });
+      showSimpleToast('Saved Offline — PDF will upload & email automatically when back online.', false);
+    } else if (recipientEmail) {
+      const pdfBase64 = uint8ToBase64(pdfBytes);
+      const emailPayload = buildFormEmailPayload(publicPdfUrl, pdfBase64);
+      try {
+        const sent = await window.sendFormEmailViaProxyOrWebhook(emailPayload);
+        if (sent) {
+          if (!uploadedToCloud || !savedToDb) {
+            await window.enqueueOfflineFormSubmission?.({
+              id: subId,
+              storagePath,
+              safeFileName,
+              pdfBytes: new Uint8Array(pdfBytes),
+              submissionRecord,
+              emailPayload: null,
+              needsUpload: !uploadedToCloud,
+              needsDb: !savedToDb,
+              needsEmail: false
+            });
+          }
+          showSimpleToast(`✉ PDF Emailed to ${recipientEmail}!`, false);
+        } else {
+          // Neither email-proxy nor direct webhook configured: fall back to native share/download
+          const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
+          if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
+            await navigator.share({
+              title: `${activeFillerTemplate.title} — ${submitterName}`,
+              text: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}.`,
+              files: [pdfFile]
+            });
+          } else {
+            const blobUrl = URL.createObjectURL(pdfBlob);
+            const a = document.createElement('a');
+            a.href = blobUrl;
+            a.download = safeFileName;
+            a.click();
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+          }
+          showSimpleToast('Saved! (Configure Auto-Email Proxy/Webhook for silent sending)', false);
+        }
+      } catch (mailErr) {
+        await window.enqueueOfflineFormSubmission?.({
+          id: subId,
+          storagePath,
+          safeFileName,
+          pdfBytes: new Uint8Array(pdfBytes),
+          submissionRecord,
+          emailPayload,
+          needsUpload: !uploadedToCloud,
+          needsDb: !savedToDb,
+          needsEmail: true
+        });
+        showSimpleToast(`Saved & queued for auto-retry (${mailErr.message})`, true);
+      }
+    } else {
+      const pdfFile = new File([pdfBlob], safeFileName, { type: 'application/pdf' });
+      if (navigator.canShare && navigator.canShare({ files: [pdfFile] })) {
+        await navigator.share({
+          title: `${activeFillerTemplate.title} — ${submitterName}`,
+          text: `Completed form "${activeFillerTemplate.title}" submitted by ${submitterName}.`,
+          files: [pdfFile]
+        });
+      } else {
+        const blobUrl = URL.createObjectURL(pdfBlob);
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = safeFileName;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+      }
+      showSimpleToast('Saved!', false);
+    }
+
+    clearActiveDraftAfterSend();
+    cleanupSignaturePads();
+    showFormsSubView('list');
+    renderAvailableFormsList();
+  } catch (err) {
+    showSimpleToast(`Email / PDF Error: ${err.message}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '✉ Complete & Email PDF';
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && isFillerViewVisible()) {
+    persistCurrentFormDraft(false, false);
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  if (isFillerViewVisible()) {
+    persistCurrentFormDraft(false, false);
+  }
+});
+
+window.addEventListener('DOMContentLoaded', () => {
+  ensureDraftsLoaded();
+  setTimeout(loadEmailWebhookFromSupabase, 700);
+});
+
+window.openPrivateFormPdf = async function openPrivateFormPdf(event, rawUrl) {
+  if (event && typeof event.preventDefault === 'function') event.preventDefault();
+  if (!rawUrl) return;
+  const tab = window.open('about:blank', '_blank');
+  if (tab) {
+    try { tab.opener = null; } catch {}
+  }
+  try {
+    const resolved = typeof window.actResolvePrivateStorageUrl === 'function'
+      ? await window.actResolvePrivateStorageUrl(rawUrl)
+      : rawUrl;
+    if (tab && !tab.closed) {
+      tab.location.href = resolved;
+    } else {
+      window.open(resolved, '_blank', 'noopener');
+    }
+  } catch (e) {
+    if (tab && !tab.closed) tab.close();
+    if (typeof showSimpleToast === 'function') showSimpleToast('Could not open PDF', true);
+  }
+};
+
+// Selective logout cleanup: clear in-memory and local personal form drafts on shared devices
+if (typeof window !== 'undefined' && !window._actPdfFormsLogoutHookInstalled) {
+  window._actPdfFormsLogoutHookInstalled = true;
+  window.addEventListener('act:logout', () => {
+    try {
+      formDraftsCache = [];
+      formDraftsReadyPromise = null;
+      if (typeof draftState === 'object' && draftState) {
+        draftState.activeTemplateId = null;
+        draftState.activeDraftId = null;
+        draftState.pendingResumeDraftId = null;
+        draftState.initialSnapshotJson = '';
+      }
+      if (typeof indexedDB !== 'undefined') {
+        const req = indexedDB.open(DRAFTS_IDB_NAME, 1);
+        req.onsuccess = () => {
+          try {
+            const db = req.result;
+            if (db.objectStoreNames.contains(DRAFTS_IDB_STORE)) {
+              const tx = db.transaction(DRAFTS_IDB_STORE, 'readwrite');
+              tx.objectStore(DRAFTS_IDB_STORE).clear();
+            }
+            db.close();
+          } catch (_) {}
+        };
+      }
+    } catch (_) {}
+  });
+}
+
+
+// =========================================================================
+// ACT OFFLINE FORM QUEUE (IndexedDB) + EMAIL-PROXY HELPER
+// =========================================================================
+(function initActOfflineFormQueue() {
+  const FORM_QUEUE_DB = 'ACT_OfflineFormQueue_v1';
+  const FORM_QUEUE_STORE = 'pending';
+  let formsFlushInFlight = false;
+  window._actQueuedFormIds = new Set();
+
+  function openFormQueueDb() {
+    return new Promise((resolve, reject) => {
+      if (typeof indexedDB === 'undefined') {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+      const req = indexedDB.open(FORM_QUEUE_DB, 1);
+      req.onupgradeneeded = (e) => {
+        const db = e.target.result;
+        if (!db.objectStoreNames.contains(FORM_QUEUE_STORE)) {
+          db.createObjectStore(FORM_QUEUE_STORE, { keyPath: 'id' });
+        }
+      };
+      req.onsuccess = (e) => resolve(e.target.result);
+      req.onerror = (e) => reject(e.target.error);
+    });
+  }
+
+  window.sendFormEmailViaProxyOrWebhook = async function sendFormEmailViaProxyOrWebhook(emailPayload) {
+    if (!emailPayload || !emailPayload.recipientEmail) return false;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+
+    // 1. Prefer authenticated Supabase Edge Function `email-proxy`
+    if (typeof supabaseClient !== 'undefined' && supabaseClient && token) {
+      let proxyErrMsg = null;
+      let proxyNotFound = false;
+      try {
+        const { data, error } = await supabaseClient.functions.invoke('email-proxy', {
+          body: { ...emailPayload, sessionToken: token }
+        });
+        if (!error && data && data.ok === true) {
+          return true;
+        }
+        const status = error?.context?.status;
+        let bodyMsg = data?.error || null;
+        if (!bodyMsg && error?.context && typeof error.context.json === 'function') {
+          try {
+            const errJson = await error.context.json();
+            bodyMsg = errJson?.error || errJson?.message || null;
+          } catch {}
+        }
+        if (status === 404) {
+          proxyNotFound = true;
+        } else {
+          proxyErrMsg = bodyMsg || error?.message || (status ? `email-proxy HTTP ${status}` : 'email-proxy rejected request');
+        }
+      } catch (proxyErr) {
+        proxyErrMsg = proxyErr?.message || String(proxyErr);
+      }
+
+      if (proxyErrMsg && !actEmailWebhookUrl) {
+        throw new Error(proxyErrMsg);
+      }
+      if (!proxyNotFound && !actEmailWebhookUrl) {
+        throw new Error('email-proxy did not confirm delivery');
+      }
+    }
+
+    // 2. Backwards-compatible fallback to direct Google Apps Script webhook URL
+    if (!actEmailWebhookUrl) return false;
+    const fetchMail = typeof window.fetchWithTimeout === 'function' ? window.fetchWithTimeout : fetch;
+    const response = await fetchMail(actEmailWebhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(emailPayload)
+    });
+    const resJson = await response.json();
+    if (!resJson || !resJson.ok) {
+      throw new Error(resJson?.error || 'Email webhook rejected request');
+    }
+    return true;
+  };
+
+  window.enqueueOfflineFormSubmission = async function enqueueOfflineFormSubmission(job) {
+    if (!job || !job.id) return false;
+    try {
+      const db = await openFormQueueDb();
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+        tx.objectStore(FORM_QUEUE_STORE).put({ ...job, queuedAt: Date.now() });
+        tx.oncomplete = () => resolve();
+        tx.onerror = (e) => reject(e.target.error);
+      });
+      window._actQueuedFormIds.add(job.id);
+      return true;
+    } catch (e) {
+      console.warn('Could not enqueue offline form submission:', e);
+      return false;
+    }
+  };
+
+  window.removeQueuedFormSubmission = async function removeQueuedFormSubmission(id) {
+    if (!id) return;
+    window._actQueuedFormIds.delete(id);
+    try {
+      const db = await openFormQueueDb();
+      await new Promise((resolve) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+        tx.objectStore(FORM_QUEUE_STORE).delete(id);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+    } catch {}
+  };
+
+  window.syncQueuedFormState = async function syncQueuedFormState() {
+    try {
+      const db = await openFormQueueDb();
+      const jobs = await new Promise((resolve) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readonly');
+        const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      });
+      window._actQueuedFormIds = new Set(jobs.map(j => j.id).filter(Boolean));
+      const existingIds = new Set((formSubmissions || []).map(s => s.id));
+      jobs.forEach(j => {
+        if (j?.submissionRecord?.id && !existingIds.has(j.submissionRecord.id)) {
+          formSubmissions.unshift(j.submissionRecord);
+          existingIds.add(j.submissionRecord.id);
+        }
+      });
+    } catch {}
+  };
+
+  window.flushOfflineFormQueue = async function flushOfflineFormQueue(showToast = false) {
+    if (formsFlushInFlight || typeof isOnline === 'undefined' || !isOnline) return;
+    if (typeof supabaseClient === 'undefined' || !supabaseClient) return;
+    const token = typeof window.getActSessionToken === 'function' ? window.getActSessionToken() : null;
+    if (!token) return;
+
+    formsFlushInFlight = true;
+    try {
+      const db = await openFormQueueDb();
+      const jobs = await new Promise((resolve) => {
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readonly');
+        const req = tx.objectStore(FORM_QUEUE_STORE).getAll();
+        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+        req.onerror = () => resolve([]);
+      });
+      if (!jobs.length) return;
+
+      let completedCount = 0;
+      for (const job of jobs) {
+        let needsUpload = Boolean(job.needsUpload);
+        let needsDb = Boolean(job.needsDb);
+        let needsEmail = Boolean(job.needsEmail);
+        const rec = { ...(job.submissionRecord || {}) };
+
+        if (needsUpload && job.pdfBytes && job.storagePath) {
+          try {
+            const blob = new Blob([job.pdfBytes], { type: 'application/pdf' });
+            const { error } = await supabaseClient.storage.from('forms').upload(job.storagePath, blob, {
+              contentType: 'application/pdf',
+              upsert: true
+            });
+            if (!error) {
+              const { data: pub } = supabaseClient.storage.from('forms').getPublicUrl(job.storagePath);
+              rec.filled_pdf_url = pub?.publicUrl || rec.filled_pdf_url || null;
+              needsUpload = false;
+            }
+          } catch {}
+        }
+
+        if (needsDb && rec.id) {
+          try {
+            const { data: subRes, error: subErr } = await supabaseClient.rpc('act_insert_form_submission', {
+              p_session_token: token,
+              p_submission: rec
+            });
+            if (!subErr && (!subRes || subRes.ok !== false)) {
+              needsDb = false;
+            }
+          } catch {}
+        }
+
+        if (needsEmail && job.emailPayload) {
+          try {
+            const payload = { ...job.emailPayload };
+            const sent = await window.sendFormEmailViaProxyOrWebhook(payload);
+            if (sent) needsEmail = false;
+          } catch {}
+        }
+
+        const tx = db.transaction(FORM_QUEUE_STORE, 'readwrite');
+        if (!needsUpload && !needsDb && !needsEmail) {
+          tx.objectStore(FORM_QUEUE_STORE).delete(job.id);
+          window._actQueuedFormIds.delete(job.id);
+          const idx = (formSubmissions || []).findIndex(s => s.id === job.id);
+          if (idx >= 0) {
+            formSubmissions[idx] = { ...formSubmissions[idx], ...rec };
+          } else if (rec.id) {
+            formSubmissions.unshift(rec);
+          }
+          completedCount++;
+        } else {
+          window._actQueuedFormIds.add(job.id);
+          tx.objectStore(FORM_QUEUE_STORE).put({
+            ...job,
+            submissionRecord: rec,
+            needsUpload,
+            needsDb,
+            needsEmail,
+            lastAttemptAt: Date.now()
+          });
+        }
+      }
+
+      if (completedCount > 0) {
+        try { localStorage.setItem('fieldops_form_submissions', JSON.stringify(formSubmissions)); } catch (e) {}
+        if (typeof renderAvailableFormsList === 'function') renderAvailableFormsList();
+        if (showToast && typeof showSimpleToast === 'function') {
+          showSimpleToast(`Synced ${completedCount} queued field form(s)!`, false);
+        }
+      }
+    } catch (e) {
+      console.warn('Offline form queue flush warning:', e);
+    } finally {
+      formsFlushInFlight = false;
+    }
+  };
+
+  window.addEventListener('online', () => {
+    window.flushOfflineFormQueue(true).catch(() => {});
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      window.flushOfflineFormQueue(false).catch(() => {});
+    }
+  });
+})();
