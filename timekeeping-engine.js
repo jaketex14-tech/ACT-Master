@@ -1,15 +1,14 @@
 // =========================================================================
 // ACT MASTER - TIMEKEEPING ENGINE (timekeeping-engine.js)
-// Hours-only field timekeeping, Prevailing Wage classification enforcement,
-// tiered anniversary PTO tracking, Multi-Day PTO & PTO Requests (8h/day
-// total default net of regular time, strict 40h/wk combined cap), Daily Field
-// Logs (CRUD + permanent Supabase Storage photos + audit), Punch Verification
-// Photos (Clock In & End Break for self-clock Crew + Kiosk), hardwired "Not
-// Listed" manual Job & Cost Code support, Supervisor backdated crew punches,
-// 39 shared Sage standard cost codes, RPC-backed employee/job metadata saves,
+// Sunday-Saturday pay periods, Prevailing Wage classification enforcement,
+// selectable Leave Pay IDs (VAC 9, PTO 22, HOL 23, UNPAID omitted), tiered
+// anniversary PTO tracking (8h/day default, strict 40h/wk combined cap),
+// configurable 6-minute (0.1h) rounding, per-employee Office Audit Notes,
+// BusyBusy-layout Time Cards PDF (pdf-lib), 7-column Sage 300 CRE .TXT
+// payroll export (Daily PW >10h OT, Weekly >40h OT, Sunday & Holiday DT),
+// Payroll Audit .CSV, Daily Field Logs, Punch Verification Photos, Kiosk,
 // paginated Supabase sync, offline IndexedDB outbox & Supabase Realtime.
-// - Zero payroll math, zero OT tiers, zero wage rates / dollar figures
-// - Exact punch-to-punch / minute-accurate hours with manual breaks only
+// - Zero wage rates or dollar figures
 // - Crew members (even with self-clock) can NEVER backdate or edit timecards
 // =========================================================================
 (function initACTTimekeepingEngine() {
@@ -19,6 +18,7 @@
   const IDB_VERSION = 1;
   const LS_CACHE_KEY = 'act_timekeeping_cache_v1';
   const RULES_SETTINGS_ID = 'timekeeping_rules';
+  const AUDIT_NOTES_SETTINGS_ID = 'timekeeping_audit_notes';
   const DAILY_LOG_PHOTO_BUCKET = 'daily-log-photos';
   const PUNCH_PHOTO_BUCKET = 'time-punch-photos';
   const PTO_DAILY_TARGET_HOURS = 8;
@@ -40,9 +40,22 @@
     return clean ? `${CUSTOM_ENTRY_PREFIX}${clean}` : '';
   }
 
+  const DEFAULT_PW_HOLIDAYS = [
+    '2026-01-01', '2026-05-25', '2026-07-04', '2026-09-07', '2026-11-11', '2026-11-26', '2026-12-25',
+    '2027-01-01', '2027-05-31', '2027-07-04', '2027-09-06', '2027-11-11', '2027-11-25', '2027-12-25'
+  ];
+
+  const DEFAULT_ACT_HOLIDAYS = [
+    '2026-01-01', '2026-05-25', '2026-07-04', '2026-09-07', '2026-11-26', '2026-11-27', '2026-12-25',
+    '2027-01-01', '2027-05-31', '2027-07-04', '2027-09-06', '2027-11-25', '2027-11-26', '2027-12-25'
+  ];
+
   const DEFAULT_RULES = {
     requireInjurySignOff: true,
     kioskRequirePhoto: true,
+    roundingIntervalMin: 0, // 0 = exact minute, 6 = BusyBusy 6-min (0.1h) rounding
+    pwHolidays: DEFAULT_PW_HOLIDAYS.slice(),
+    actHolidays: DEFAULT_ACT_HOLIDAYS.slice(),
     ptoPolicy: {
       annualGrantHours: 40,
       tier1Rate: 0.02,
@@ -52,12 +65,47 @@
   };
 
   const DEFAULT_WORK_CLASSES = [
-    { id: 'WC-FIN', code: 'CONC-FIN', name: 'Concrete Finisher' },
-    { id: 'WC-CARP', code: 'CARP-FRM', name: 'Carpenter / Form Setter' },
-    { id: 'WC-OPER', code: 'OPER-HVY', name: 'Heavy Equipment Operator' },
-    { id: 'WC-LAB', code: 'LAB-GEN', name: 'Construction Laborer' },
-    { id: 'WC-IRON', code: 'IRON-RBR', name: 'Ironworker / Rebar' }
+    { id: 'WC-CM', code: 'CM', name: 'Cement Mason / Concrete Finisher' },
+    { id: 'WC-CARP', code: 'CARP', name: 'Carpenter / Form Setter' },
+    { id: 'WC-OEII', code: 'OEII', name: 'Operating Engineer II / Equipment Operator' },
+    { id: 'WC-LAB', code: 'LAB', name: 'Construction Laborer' },
+    { id: 'WC-IW', code: 'IW', name: 'Ironworker / Rebar' },
+    { id: 'WC-SUPV', code: 'SUPV', name: 'Prevailing Wage Supervisor' }
   ];
+
+  const LEGACY_WC_CODE_MAP = {
+    'CONC-FIN': 'CM',
+    'CARP-FRM': 'CARP',
+    'OPER-HVY': 'OEII',
+    'LAB-GEN': 'LAB',
+    'IRON-RBR': 'IW'
+  };
+
+  function normalizeSageWorkClassCode(rawCode) {
+    const clean = String(rawCode || '').trim().toUpperCase();
+    if (!clean) return '';
+    return LEGACY_WC_CODE_MAP[clean] || clean;
+  }
+
+  function normalizeHolidayList(list, fallback) {
+    if (!Array.isArray(list)) return (fallback || []).slice();
+    const valid = list
+      .map((d) => String(d || '').trim())
+      .filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d));
+    return Array.from(new Set(valid)).sort();
+  }
+
+  function mergeRulesWithDefaults(parsed) {
+    const p = (parsed && typeof parsed === 'object') ? parsed : {};
+    return {
+      ...DEFAULT_RULES,
+      ...p,
+      roundingIntervalMin: Number(p.roundingIntervalMin) === 6 ? 6 : 0,
+      pwHolidays: Array.isArray(p.pwHolidays) ? normalizeHolidayList(p.pwHolidays, DEFAULT_PW_HOLIDAYS) : DEFAULT_PW_HOLIDAYS.slice(),
+      actHolidays: Array.isArray(p.actHolidays) ? normalizeHolidayList(p.actHolidays, DEFAULT_ACT_HOLIDAYS) : DEFAULT_ACT_HOLIDAYS.slice(),
+      ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(p.ptoPolicy || {}) }
+    };
+  }
 
   // =========================================================================
   // 1. SAFE ACT BRIDGES & RBAC
@@ -672,6 +720,7 @@
     timeEntries: [],         // newest first
     dailyLogs: [],           // newest first
     supervisorCrews: {},     // { [supervisorId]: [empId, ...] }
+    auditNotes: {},          // { [weekStartIso]: { [empId]: { note, updatedBy, updatedAt } } }
     auditLogs: [],           // newest first
     outbox: []               // queued offline mutations
   };
@@ -715,6 +764,7 @@
       timeEntries: tkState.timeEntries,
       dailyLogs: tkState.dailyLogs,
       supervisorCrews: tkState.supervisorCrews,
+      auditNotes: tkState.auditNotes,
       auditLogs: tkState.auditLogs.slice(0, 150),
       outbox: tkState.outbox
     });
@@ -888,22 +938,39 @@
     return { ok: true, date: atD };
   }
 
+  function addDaysIso(isoDateStr, deltaDays) {
+    const d = parseIsoDateLocal(isoDateStr);
+    if (!d) return isoDateStr;
+    const next = new Date(d.getFullYear(), d.getMonth(), d.getDate() + (Number(deltaDays) || 0));
+    return formatIsoDateLocal(next);
+  }
+
+  // Sunday–Saturday Pay Period Bounds (matches BusyBusy & Sage 300 CRE payroll week)
   function getWeekBounds(offsetWeeks = 0, refDate = new Date()) {
     const base = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate());
     const dayOfWeek = base.getDay(); // 0=Sun..6=Sat
-    const diffToMon = dayOfWeek === 0 ? -6 : 1 - dayOfWeek;
-    const mon = new Date(base);
-    mon.setDate(base.getDate() + diffToMon + (Number(offsetWeeks) || 0) * 7);
-    const sun = new Date(mon);
-    sun.setDate(mon.getDate() + 6);
+    const sun = new Date(base);
+    sun.setDate(base.getDate() - dayOfWeek + (Number(offsetWeeks) || 0) * 7);
+    const sat = new Date(sun);
+    sat.setDate(sun.getDate() + 6);
 
     const fmtShort = (dt) =>
       dt.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-    const label = `${fmtShort(mon)} – ${fmtShort(sun)}, ${sun.getFullYear()}`;
+    const fmtPdf = (dt) =>
+      dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+    const label = `${fmtShort(sun)} – ${fmtShort(sat)}, ${sat.getFullYear()}`;
+    const pdfLabel = `${fmtPdf(sun)} - ${fmtPdf(sat)}`;
+    const days = [];
+    for (let i = 0; i < 7; i++) {
+      const cur = new Date(sun.getFullYear(), sun.getMonth(), sun.getDate() + i);
+      days.push(formatIsoDateLocal(cur));
+    }
     return {
-      startDate: formatIsoDateLocal(mon),
-      endDate: formatIsoDateLocal(sun),
+      startDate: formatIsoDateLocal(sun),
+      endDate: formatIsoDateLocal(sat),
       label,
+      pdfLabel,
+      days,
       isCurrentWeek: (Number(offsetWeeks) || 0) === 0
     };
   }
@@ -919,24 +986,117 @@
     return (Number.isFinite(h) ? h : 0) * 60 + (Number.isFinite(m) ? m : 0);
   }
 
-  function isPtoPayId(payId) {
-    return payId === 'PTO' || payId === 'VAC' || payId === 'SICK';
+  function normalizePayId(payId) {
+    const up = String(payId || 'REG').trim().toUpperCase();
+    if (up === 'VAC') return 'VAC';
+    if (up === 'PTO' || up === 'SICK') return 'PTO';
+    if (up === 'HOL') return 'HOL';
+    if (up === 'UNPAID') return 'UNPAID';
+    return 'REG';
   }
 
-  // Exact punch-to-punch / minute-accurate hours (manual breaks only, zero rounding)
-  function calcEntryHours(entry) {
-    if (!entry) return 0;
-    const start = parseTimeToMinutes(entry.startTime);
-    const end = parseTimeToMinutes(entry.endTime);
-    const rawMin = end >= start ? end - start : (1440 - start) + end;
+  function isUnpaidPayId(payId) {
+    return normalizePayId(payId) === 'UNPAID';
+  }
 
-    if (isPtoPayId(entry.payId)) {
-      return Math.max(0, +(rawMin / 60).toFixed(2));
+  function isHolidayPayId(payId) {
+    return normalizePayId(payId) === 'HOL';
+  }
+
+  // Leave types that deduct from PTO bank & obey 40h/wk combined cap
+  function isPtoBankPayId(payId) {
+    const p = normalizePayId(payId);
+    return p === 'VAC' || p === 'PTO';
+  }
+
+  // Backward-compatible alias
+  function isPtoPayId(payId) {
+    return isPtoBankPayId(payId);
+  }
+
+  // Non-worked leave entries (do not require job/cost code or shift overlap checks)
+  function isLeavePayId(payId) {
+    const p = normalizePayId(payId);
+    return p === 'VAC' || p === 'PTO' || p === 'HOL' || p === 'UNPAID';
+  }
+
+  function getPayIdDisplayLabel(payId) {
+    const p = normalizePayId(payId);
+    if (p === 'VAC') return 'Vacation (9)';
+    if (p === 'PTO') return 'Personal Time (22)';
+    if (p === 'HOL') return 'Holiday (23)';
+    if (p === 'UNPAID') return 'Unpaid';
+    return 'Worked';
+  }
+
+  // Identifies Unpaid leave OR BusyBusy-style 98/99 Nonpaid absence entries
+  function isNonpaidAbsenceEntry(te) {
+    if (!te) return false;
+    if (isUnpaidPayId(te.payId)) return true;
+    const cc = findCostCode(te.costCodeId);
+    const ccCode = String(cc?.sage_cost_code || '').trim();
+    const ccName = String(cc?.name || '').trim().toLowerCase();
+    if (ccCode === '98' || ccCode === '99') return true;
+    if (/excused absence.*nonpaid|unexcused absence.*nonpaid/i.test(ccName)) return true;
+    const job = findJob(te.jobId);
+    const jobNum = String(job?.sage_job_number || '').trim();
+    const jobName = String(job?.name || '').trim().toLowerCase();
+    if (jobNum === '#99' || jobNum === '#98') return true;
+    if (/excused absence.*nonpaid|unexcused absence.*nonpaid/i.test(jobName)) return true;
+    return false;
+  }
+
+  function getRoundingIntervalMin() {
+    return Number(tkState.rules?.roundingIntervalMin) === 6 ? 6 : 0;
+  }
+
+  function roundMinutes(mins, interval = getRoundingIntervalMin()) {
+    const m = Math.max(0, Math.round(Number(mins) || 0));
+    if (!interval || interval <= 1) return m;
+    return Math.round(m / interval) * interval;
+  }
+
+  function formatMinutesHHMM(totalMin) {
+    const clean = Math.max(0, Math.round(Number(totalMin) || 0));
+    const h = Math.floor(clean / 60);
+    const m = clean % 60;
+    return `${pad2(h)}:${pad2(m)}`;
+  }
+
+  function formatTime12hFromMinutes(totalMin) {
+    const norm = ((Math.round(Number(totalMin) || 0) % 1440) + 1440) % 1440;
+    const h24 = Math.floor(norm / 60);
+    const m = norm % 60;
+    const ampm = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 || 12;
+    return `${h12}:${pad2(m)} ${ampm}`;
+  }
+
+  // Minute-accurate or 6-min rounded (BusyBusy 0.1h) minutes calculation
+  function calcEntryMinutes(entry, { useRounding = true } = {}) {
+    if (!entry) return 0;
+    const interval = useRounding ? getRoundingIntervalMin() : 0;
+    const rawStart = parseTimeToMinutes(entry.startTime);
+    const rawEnd = parseTimeToMinutes(entry.endTime);
+
+    if (isLeavePayId(entry.payId)) {
+      const rawMin = rawEnd >= rawStart ? rawEnd - rawStart : (1440 - rawStart) + rawEnd;
+      return Math.max(0, roundMinutes(rawMin, interval));
     }
 
-    const unpaidBreak = Math.max(0, Number(entry.unpaidBreakMin) || 0);
-    const netMin = Math.max(0, rawMin - unpaidBreak);
-    return +(netMin / 60).toFixed(2);
+    if (rawStart === rawEnd && entry.startTime === entry.endTime) return 0;
+
+    const startMin = interval ? roundMinutes(rawStart, interval) : rawStart;
+    const endMin = interval ? roundMinutes(rawEnd, interval) : rawEnd;
+    const rawMin = endMin >= startMin ? endMin - startMin : (1440 - startMin) + endMin;
+    const unpaidBreak = interval
+      ? roundMinutes(Math.max(0, Number(entry.unpaidBreakMin) || 0), interval)
+      : Math.max(0, Number(entry.unpaidBreakMin) || 0);
+    return Math.max(0, rawMin - unpaidBreak);
+  }
+
+  function calcEntryHours(entry, opts) {
+    return +(calcEntryMinutes(entry, opts) / 60).toFixed(2);
   }
 
   function hoursToPtoWindow(hours) {
@@ -970,7 +1130,7 @@
 
   function getPendingPtoRequests() {
     return tkState.timeEntries
-      .filter((te) => te.status === 'Requested' && isPtoPayId(te.payId))
+      .filter((te) => te.status === 'Requested' && isLeavePayId(te.payId))
       .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')));
   }
 
@@ -1093,12 +1253,15 @@
   function getEmployeeDayHours(empId, isoDateStr, excludeEntryId = null) {
     let regHours = 0;
     let ptoHours = 0;
+    let holHours = 0;
 
     tkState.timeEntries.forEach((te) => {
       if (te.employeeId !== empId || te.date !== isoDateStr) return;
       if (excludeEntryId && te.id === excludeEntryId) return;
+      if (isNonpaidAbsenceEntry(te)) return;
       const hrs = calcEntryHours(te);
-      if (isPtoPayId(te.payId)) ptoHours += hrs;
+      if (isPtoBankPayId(te.payId)) ptoHours += hrs;
+      else if (isHolidayPayId(te.payId)) holHours += hrs;
       else regHours += hrs;
     });
 
@@ -1109,23 +1272,27 @@
 
     regHours = +regHours.toFixed(2);
     ptoHours = +ptoHours.toFixed(2);
-    const totalHours = +(regHours + ptoHours).toFixed(2);
+    holHours = +holHours.toFixed(2);
+    const totalHours = +(regHours + ptoHours + holHours).toFixed(2);
     const defaultPtoHours = Math.max(0, +(PTO_DAILY_TARGET_HOURS - totalHours).toFixed(2));
 
-    return { regHours, ptoHours, totalHours, defaultPtoHours };
+    return { regHours, ptoHours, holHours, totalHours, defaultPtoHours };
   }
 
   function getEmployeeWeekHours(empId, isoDateStr, excludeEntryId = null) {
     const bounds = getWeekBoundsForDate(isoDateStr);
     let regHours = 0;
     let ptoHours = 0;
+    let holHours = 0;
 
     tkState.timeEntries.forEach((te) => {
       if (te.employeeId !== empId) return;
       if (excludeEntryId && te.id === excludeEntryId) return;
       if (te.date < bounds.startDate || te.date > bounds.endDate) return;
+      if (isNonpaidAbsenceEntry(te)) return;
       const hrs = calcEntryHours(te);
-      if (isPtoPayId(te.payId)) ptoHours += hrs;
+      if (isPtoBankPayId(te.payId)) ptoHours += hrs;
+      else if (isHolidayPayId(te.payId)) holHours += hrs;
       else regHours += hrs;
     });
 
@@ -1139,13 +1306,15 @@
 
     regHours = +regHours.toFixed(2);
     ptoHours = +ptoHours.toFixed(2);
-    const combinedHours = +(regHours + ptoHours).toFixed(2);
+    holHours = +holHours.toFixed(2);
+    const combinedHours = +(regHours + ptoHours + holHours).toFixed(2);
     const remainingPtoRoom = Math.max(0, +(PTO_WEEKLY_COMBINED_CAP - combinedHours).toFixed(2));
 
     return {
       bounds,
       regHours,
       ptoHours,
+      holHours,
       combinedHours,
       remainingPtoRoom,
       weeklyCap: PTO_WEEKLY_COMBINED_CAP
@@ -1159,8 +1328,12 @@
     multiDay = false,
     skipWeekends = true,
     customSingleDayHours = null,
-    excludeEntryId = null
+    excludeEntryId = null,
+    payId = 'VAC'
   }) {
+    const normPay = isLeavePayId(payId) ? normalizePayId(payId) : 'VAC';
+    const enforceCapAndBank = isPtoBankPayId(normPay);
+
     if (!employeeId) return { ok: false, error: 'Select an employee.', days: [] };
     const startD = parseIsoDateLocal(startDate);
     if (!startD) return { ok: false, error: 'Select a valid start date.', days: [] };
@@ -1172,7 +1345,7 @@
 
     const totalCalDays = Math.round((endD.getTime() - startD.getTime()) / (24 * 3600 * 1000)) + 1;
     if (totalCalDays > 31) {
-      return { ok: false, error: 'Multi-day PTO range cannot exceed 31 days at once.', days: [] };
+      return { ok: false, error: 'Multi-day time-off range cannot exceed 31 days at once.', days: [] };
     }
 
     const dates = [];
@@ -1209,17 +1382,21 @@
       const weekCombinedBefore = +(wkBase.combinedHours + addedSoFar).toFixed(2);
       const weekRemaining = Math.max(0, +(PTO_WEEKLY_COMBINED_CAP - weekCombinedBefore).toFixed(2));
 
-      const defaultHours = dayInfo.defaultPtoHours;
+      const defaultHours = enforceCapAndBank ? dayInfo.defaultPtoHours : PTO_DAILY_TARGET_HOURS;
       let desiredHours = defaultHours;
       if (!multiDay && customSingleDayHours !== null && customSingleDayHours !== '' && Number.isFinite(Number(customSingleDayHours))) {
         desiredHours = Math.max(0, +Number(customSingleDayHours).toFixed(2));
       }
 
-      const plannedHours = +Math.min(desiredHours, weekRemaining).toFixed(2);
-      const trimmed = Math.max(0, +(desiredHours - plannedHours).toFixed(2));
+      const plannedHours = enforceCapAndBank
+        ? +Math.min(desiredHours, weekRemaining).toFixed(2)
+        : +desiredHours.toFixed(2);
+      const trimmed = enforceCapAndBank ? Math.max(0, +(desiredHours - plannedHours).toFixed(2)) : 0;
       const cappedByWeek = trimmed > 0.001;
 
-      weekBatchAdded.set(wkKey, +(addedSoFar + plannedHours).toFixed(2));
+      if (!isUnpaidPayId(normPay)) {
+        weekBatchAdded.set(wkKey, +(addedSoFar + plannedHours).toFixed(2));
+      }
       totalPlannedHours = +(totalPlannedHours + plannedHours).toFixed(2);
       totalTrimmedByCap = +(totalTrimmedByCap + trimmed).toFixed(2);
 
@@ -1236,7 +1413,7 @@
         cappedByWeek,
         trimmedHours: trimmed,
         weekCombinedBefore,
-        weekCombinedAfter: +(weekCombinedBefore + plannedHours).toFixed(2),
+        weekCombinedAfter: isUnpaidPayId(normPay) ? weekCombinedBefore : +(weekCombinedBefore + plannedHours).toFixed(2),
         weekRemainingBefore: weekRemaining
       });
     }
@@ -1247,6 +1424,8 @@
     return {
       ok: true,
       employeeId,
+      payId: normPay,
+      enforceCapAndBank,
       multiDay: Boolean(multiDay),
       days,
       billableDayCount: days.filter((d) => d.plannedHours > 0).length,
@@ -1254,7 +1433,7 @@
       totalTrimmedByCap,
       anyCappedByWeek: totalTrimmedByCap > 0.001,
       availablePto: ptoStatus.availableHours,
-      exceedsBalance: totalPlannedHours > ptoStatus.availableHours + 0.001
+      exceedsBalance: enforceCapAndBank && totalPlannedHours > ptoStatus.availableHours + 0.001
     };
   }
 
@@ -1285,10 +1464,11 @@
 
     tkState.timeEntries.forEach((te) => {
       if (te.employeeId !== emp.id) return;
+      if (isNonpaidAbsenceEntry(te)) return;
       const hrs = calcEntryHours(te);
-      if (isPtoPayId(te.payId)) {
+      if (isPtoBankPayId(te.payId)) {
         usedHours += hrs;
-      } else {
+      } else if (!isHolidayPayId(te.payId)) {
         workedHours += hrs;
       }
     });
@@ -1371,6 +1551,8 @@
         employee: emp,
         workedHours: 0,
         ptoHours: 0,
+        holHours: 0,
+        unpaidHours: 0,
         pwHours: 0,
         totalHours: 0,
         entryCount: 0,
@@ -1382,7 +1564,7 @@
 
     const pwLines = [];
 
-    const addLine = (empId, jobId, wcId, ccId, payId, hrs, date, status, signed, entryId) => {
+    const addLine = (empId, jobId, wcId, ccId, payId, hrs, date, status, signed, entryId, rawEntry = null) => {
       let bucket = byEmp.get(empId);
       if (!bucket) {
         const emp = findEmployee(empId) || { id: empId, full_name: empId };
@@ -1390,6 +1572,8 @@
           employee: emp,
           workedHours: 0,
           ptoHours: 0,
+          holHours: 0,
+          unpaidHours: 0,
           pwHours: 0,
           totalHours: 0,
           entryCount: 0,
@@ -1405,8 +1589,20 @@
       if (status !== 'Approved' && status !== 'Locked' && status !== 'Live') bucket.unapprovedCount += 1;
       if (status === 'Live') bucket.isLive = true;
 
-      if (isPtoPayId(payId)) {
+      const isNonpaid = rawEntry ? isNonpaidAbsenceEntry(rawEntry) : isUnpaidPayId(payId);
+      if (isNonpaid) {
+        bucket.unpaidHours = +(bucket.unpaidHours + hrs).toFixed(2);
+        return;
+      }
+
+      if (isPtoBankPayId(payId)) {
         bucket.ptoHours = +(bucket.ptoHours + hrs).toFixed(2);
+        bucket.totalHours = +(bucket.totalHours + hrs).toFixed(2);
+        return;
+      }
+
+      if (isHolidayPayId(payId)) {
+        bucket.holHours = +(bucket.holHours + hrs).toFixed(2);
         bucket.totalHours = +(bucket.totalHours + hrs).toFixed(2);
         return;
       }
@@ -1418,6 +1614,8 @@
       if (job && job.is_prevailing_wage) {
         const wc = findWorkClass(jobId, wcId);
         const cc = findCostCode(ccId);
+        const ccCode = cc ? String(cc.sage_cost_code || '').trim() : '';
+        if (ccCode === '15' || ccCode === '16') return;
         bucket.pwHours = +(bucket.pwHours + hrs).toFixed(2);
         pwLines.push({
           entryId,
@@ -1428,7 +1626,7 @@
           jobId,
           sageJobNumber: job.sage_job_number || job.id,
           jobName: job.name,
-          workClassCode: wc ? wc.code : 'MISSING',
+          workClassCode: wc ? normalizeSageWorkClassCode(wc.code) : 'MISSING',
           workClassName: wc ? wc.name : 'Unassigned',
           costCode: cc ? (cc.sage_cost_code || cc.name) : '',
           hours: hrs
@@ -1439,7 +1637,7 @@
     entries.forEach((te) => {
       if (te.status === 'Requested') return;
       const hrs = calcEntryHours(te);
-      addLine(te.employeeId, te.jobId, te.workClassId, te.costCodeId, te.payId, hrs, te.date, te.status, te.signedByEmp, te.id);
+      addLine(te.employeeId, te.jobId, te.workClassId, te.costCodeId, te.payId, hrs, te.date, te.status, te.signedByEmp, te.id, te);
     });
 
     if (bounds.isCurrentWeek) {
@@ -1655,7 +1853,7 @@
       endTime: r.end_time,
       unpaidBreakMin: Number(r.unpaid_break_min) || 0,
       paidBreakMin: Number(r.paid_break_min) || 0,
-      payId: r.pay_id === 'VAC' || r.pay_id === 'SICK' ? 'PTO' : (r.pay_id || 'REG'),
+      payId: normalizePayId(r.pay_id),
       jobId: r.job_id,
       workClassId: r.work_class_id || '',
       costCodeId: r.cost_code_id || '',
@@ -2001,6 +2199,13 @@
               p_ocr_api_key: JSON.stringify(op.rules)
             });
             err = checkRpc(res, 'Timekeeping rules sync failed');
+          } else if (op.type === 'UPSERT_AUDIT_NOTES') {
+            const res = await sb.rpc('act_upsert_app_setting', {
+              p_session_token: token,
+              p_id: AUDIT_NOTES_SETTINGS_ID,
+              p_ocr_api_key: JSON.stringify(op.auditNotes || {})
+            });
+            err = checkRpc(res, 'Office audit notes sync failed');
           } else if (op.type === 'UPSERT_AUDIT') {
             const res = await sb.rpc('act_insert_time_audit_log', {
               p_session_token: token,
@@ -2125,6 +2330,7 @@
       let wcResIdx = -1;
       let crewsResIdx = -1;
       let rulesResIdx = -1;
+      let auditNotesResIdx = -1;
       let auditResIdx = -1;
 
       if (wantDailyLogs) {
@@ -2160,6 +2366,10 @@
         calls.push(
           sb.from('app_settings').select('ocr_api_key').eq('id', RULES_SETTINGS_ID).maybeSingle()
         );
+        auditNotesResIdx = calls.length;
+        calls.push(
+          sb.from('app_settings').select('ocr_api_key').eq('id', AUDIT_NOTES_SETTINGS_ID).maybeSingle()
+        );
         auditResIdx = calls.length;
         calls.push(
           sb.from('time_audit_logs')
@@ -2177,6 +2387,7 @@
       const wcRes = wcResIdx >= 0 ? results[wcResIdx] : null;
       const crewsRes = crewsResIdx >= 0 ? results[crewsResIdx] : null;
       const rulesRes = rulesResIdx >= 0 ? results[rulesResIdx] : null;
+      const auditNotesRes = auditNotesResIdx >= 0 ? results[auditNotesResIdx] : null;
       const auditRes = auditResIdx >= 0 ? results[auditResIdx] : null;
 
       if (!clocksRes.error && Array.isArray(clocksRes.data)) {
@@ -2270,11 +2481,16 @@
         if (rulesRes && !rulesRes.error && rulesRes.data?.ocr_api_key) {
           try {
             const parsed = JSON.parse(rulesRes.data.ocr_api_key);
-            tkState.rules = {
-              ...DEFAULT_RULES,
-              ...parsed,
-              ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(parsed.ptoPolicy || {}) }
-            };
+            tkState.rules = mergeRulesWithDefaults(parsed);
+          } catch {}
+        }
+        const hasPendingAuditNotes = tkState.outbox.some((o) => o.type === 'UPSERT_AUDIT_NOTES');
+        if (!hasPendingAuditNotes && auditNotesRes && !auditNotesRes.error && auditNotesRes.data?.ocr_api_key) {
+          try {
+            const parsedNotes = JSON.parse(auditNotesRes.data.ocr_api_key);
+            if (parsedNotes && typeof parsedNotes === 'object') {
+              tkState.auditNotes = parsedNotes;
+            }
           } catch {}
         }
       }
@@ -2613,7 +2829,7 @@
     return clockIn(empId, normPayload);
   }
 
-  // Multi-day or single-day PTO creation & Employee PTO Requests (8h/day default, 40h/wk cap)
+  // Multi-day or single-day Leave creation & Employee Time-Off Requests (VAC 9, PTO 22, HOL 23, UNPAID)
   async function submitPtoBatch({
     employeeId,
     startDate,
@@ -2622,16 +2838,18 @@
     skipWeekends = true,
     customSingleDayHours = null,
     notes = '',
-    isRequest = false
+    isRequest = false,
+    payId = 'VAC'
   }) {
     const activeEmp = getActiveEmployee();
     const targetEmpId = isRequest ? (activeEmp?.id || employeeId) : employeeId;
+    const normPay = isLeavePayId(payId) ? normalizePayId(payId) : 'VAC';
 
     if (!isRequest && !canManageCrewTime()) {
-      return { ok: false, error: 'Only supervisors or admins can directly add PTO. Use Request PTO instead.' };
+      return { ok: false, error: 'Only supervisors or admins can directly add time off. Use Request Time Off instead.' };
     }
     if (isRequest && !canManageCrewTime() && targetEmpId !== activeEmp?.id) {
-      return { ok: false, error: 'You can only submit PTO requests for yourself.' };
+      return { ok: false, error: 'You can only submit time-off requests for yourself.' };
     }
 
     const plan = planPtoEntries({
@@ -2640,23 +2858,25 @@
       endDate,
       multiDay,
       skipWeekends,
-      customSingleDayHours
+      customSingleDayHours,
+      payId: normPay
     });
     if (!plan.ok) return plan;
 
     const billableDays = plan.days.filter((d) => d.plannedHours > 0);
     if (billableDays.length === 0) {
-      const hitWeekCap = plan.days.some((d) => d.weekRemainingBefore <= 0.001);
+      const hitWeekCap = plan.enforceCapAndBank && plan.days.some((d) => d.weekRemainingBefore <= 0.001);
       return {
         ok: false,
         error: hitWeekCap
           ? 'Already at or above 40.00 combined hours for the selected week(s) — no PTO room remaining.'
-          : 'No PTO hours to add (selected day(s) already have 8.00+ hours recorded).'
+          : 'No hours to add (selected day(s) already have 8.00+ hours recorded).'
       };
     }
 
-    const defaultJobId = getJobs(false)[0]?.id || 'PTO';
+    const defaultJobId = getJobs(false)[0]?.id || normPay;
     const cleanNote = String(notes || '').trim();
+    const defaultLabel = getPayIdDisplayLabel(normPay);
     const createdEntries = [];
 
     for (const d of billableDays) {
@@ -2669,7 +2889,7 @@
         endTime: win.endTime,
         unpaidBreakMin: 0,
         paidBreakMin: 0,
-        payId: 'PTO',
+        payId: normPay,
         jobId: defaultJobId,
         workClassId: '',
         costCodeId: '',
@@ -2678,7 +2898,7 @@
         injuryReported: false,
         injuryNotes: '',
         gpsIn: null,
-        notes: cleanNote || (isRequest ? 'PTO Request' : 'PTO'),
+        notes: cleanNote || (isRequest ? `${defaultLabel} Request` : defaultLabel),
         punchPhotos: [],
         version: 1,
         idempotencyKey: makeId('IDEM'),
@@ -2698,7 +2918,7 @@
     recordAudit(
       createdEntries[0].id,
       isRequest ? 'PTO_REQUEST' : 'PTO_ADD',
-      `${isRequest ? 'Requested' : 'Added'} ${plan.totalPlannedHours.toFixed(2)}h PTO for ${empName} (${rangeLabel})${plan.anyCappedByWeek ? ' [40h/wk capped]' : ''}`
+      `${isRequest ? 'Requested' : 'Added'} ${plan.totalPlannedHours.toFixed(2)}h ${normPay} for ${empName} (${rangeLabel})${plan.anyCappedByWeek ? ' [40h/wk capped]' : ''}`
     );
 
     await persistLocal();
@@ -2707,6 +2927,7 @@
 
     return {
       ok: true,
+      payId: normPay,
       entries: createdEntries,
       totalHours: plan.totalPlannedHours,
       cappedByWeek: plan.anyCappedByWeek
@@ -2715,20 +2936,22 @@
 
   async function approvePtoRequest(entryId) {
     if (!canManageCrewTime()) {
-      return { ok: false, error: 'Only supervisors or admins can approve PTO requests.' };
+      return { ok: false, error: 'Only supervisors or admins can approve time-off requests.' };
     }
     const entry = tkState.timeEntries.find((t) => t.id === entryId);
     if (!entry || entry.status !== 'Requested') {
-      return { ok: false, error: 'Pending PTO request not found.' };
+      return { ok: false, error: 'Pending time-off request not found.' };
     }
 
     const hrs = calcEntryHours(entry);
-    const wk = getEmployeeWeekHours(entry.employeeId, entry.date, entry.id);
-    if (wk.combinedHours + hrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
-      return {
-        ok: false,
-        error: `Cannot approve: would exceed 40.00 combined hours for ${wk.bounds.label} (currently ${wk.combinedHours.toFixed(2)}h; max ${wk.remainingPtoRoom.toFixed(2)}h PTO allowed). Edit hours first.`
-      };
+    if (isPtoBankPayId(entry.payId)) {
+      const wk = getEmployeeWeekHours(entry.employeeId, entry.date, entry.id);
+      if (wk.combinedHours + hrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
+        return {
+          ok: false,
+          error: `Cannot approve: would exceed 40.00 combined hours for ${wk.bounds.label} (currently ${wk.combinedHours.toFixed(2)}h; max ${wk.remainingPtoRoom.toFixed(2)}h PTO allowed). Edit hours first.`
+        };
+      }
     }
 
     entry.status = 'Approved';
@@ -2737,7 +2960,7 @@
       (o) => !(o.type === 'UPSERT_TIME_ENTRY' && o.entry?.id === entry.id)
     );
     queueOutboxOp({ type: 'UPSERT_TIME_ENTRY', entry: { ...entry } });
-    recordAudit(entry.id, 'APPROVE_PTO', `Approved ${hrs.toFixed(2)}h PTO request (${entry.date})`);
+    recordAudit(entry.id, 'APPROVE_PTO', `Approved ${hrs.toFixed(2)}h ${entry.payId} request (${entry.date})`);
     await persistLocal();
     emitChange();
     flushOutbox();
@@ -2746,13 +2969,13 @@
 
   async function declinePtoRequest(entryId, reason = '') {
     if (!canManageCrewTime()) {
-      return { ok: false, error: 'Only supervisors or admins can decline PTO requests.' };
+      return { ok: false, error: 'Only supervisors or admins can decline time-off requests.' };
     }
     const idx = tkState.timeEntries.findIndex((t) => t.id === entryId);
-    if (idx === -1) return { ok: false, error: 'PTO request not found.' };
+    if (idx === -1) return { ok: false, error: 'Time-off request not found.' };
     const target = tkState.timeEntries[idx];
-    if (target.status !== 'Requested' || !isPtoPayId(target.payId)) {
-      return { ok: false, error: 'Only pending PTO requests can be declined.' };
+    if (target.status !== 'Requested' || !isLeavePayId(target.payId)) {
+      return { ok: false, error: 'Only pending time-off requests can be declined.' };
     }
 
     tkState.timeEntries.splice(idx, 1);
@@ -2763,7 +2986,7 @@
     recordAudit(
       entryId,
       'DECLINE_PTO',
-      `Declined PTO request (${target.date})${reason ? `: ${reason}` : ''}`
+      `Declined ${target.payId} request (${target.date})${reason ? `: ${reason}` : ''}`
     );
     await persistLocal();
     emitChange();
@@ -2776,37 +2999,40 @@
       return { ok: false, error: 'Only supervisors or admins can add manual time entries.' };
     }
 
-    const payId = data.payId === 'PTO' ? 'PTO' : 'REG';
+    const payId = normalizePayId(data.payId);
+    const isLeave = isLeavePayId(payId);
     const workDate = data.date || formatIsoDateLocal(new Date());
     let jobId = data.jobId || '';
     let workClassId = data.workClassId || '';
     let costCodeId = normalizeCustomCostCode(jobId, data.costCodeId || '');
 
-    if (payId !== 'PTO') {
+    if (!isLeave) {
       const check = validateHierarchy({ jobId, workClassId, costCodeId });
       if (!check.ok) return { ok: false, error: check.errors[0] };
       if (!check.job.is_prevailing_wage) workClassId = '';
     } else {
       if (!jobId) {
-        jobId = getJobs(false)[0]?.id || 'PTO';
-        workClassId = '';
-        costCodeId = '';
+        jobId = getJobs(false)[0]?.id || payId;
       }
+      workClassId = '';
+      costCodeId = '';
       const reqHrs = calcEntryHours({
         startTime: data.startTime || '08:00',
         endTime: data.endTime || '16:00',
-        payId: 'PTO',
+        payId,
         unpaidBreakMin: 0
       });
-      const wk = getEmployeeWeekHours(data.employeeId, workDate);
       if (reqHrs <= 0) {
-        return { ok: false, error: 'PTO hours must be greater than 0.' };
+        return { ok: false, error: 'Hours must be greater than 0.' };
       }
-      if (wk.combinedHours + reqHrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
-        return {
-          ok: false,
-          error: `PTO is capped at 40.00 combined hours/week (${wk.combinedHours.toFixed(2)}h already logged; max ${wk.remainingPtoRoom.toFixed(2)}h PTO remaining).`
-        };
+      if (isPtoBankPayId(payId)) {
+        const wk = getEmployeeWeekHours(data.employeeId, workDate);
+        if (wk.combinedHours + reqHrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
+          return {
+            ok: false,
+            error: `PTO is capped at 40.00 combined hours/week (${wk.combinedHours.toFixed(2)}h already logged; max ${wk.remainingPtoRoom.toFixed(2)}h PTO remaining).`
+          };
+        }
       }
     }
 
@@ -2814,9 +3040,9 @@
       id: makeId('TE'),
       employeeId: data.employeeId,
       date: workDate,
-      startTime: data.startTime || (payId === 'PTO' ? '08:00' : '07:00'),
-      endTime: data.endTime || (payId === 'PTO' ? '16:00' : '15:30'),
-      unpaidBreakMin: payId === 'PTO' ? 0 : Math.max(0, Number(data.unpaidBreakMin) || 0),
+      startTime: data.startTime || (isLeave ? '08:00' : '07:00'),
+      endTime: data.endTime || (isLeave ? '16:00' : '15:30'),
+      unpaidBreakMin: isLeave ? 0 : Math.max(0, Number(data.unpaidBreakMin) || 0),
       paidBreakMin: 0,
       payId,
       jobId,
@@ -2855,14 +3081,15 @@
 
     const nextEmpId = updates.employeeId || entry.employeeId;
     const nextDate = updates.date || entry.date;
-    const nextPay = updates.payId === 'PTO' ? 'PTO' : 'REG';
-    const nextJobId = updates.jobId || entry.jobId;
+    const nextPay = normalizePayId(updates.payId || entry.payId);
+    const isLeave = isLeavePayId(nextPay);
+    const nextJobId = updates.jobId || entry.jobId || (isLeave ? (getJobs(false)[0]?.id || nextPay) : '');
     const nextCcId = normalizeCustomCostCode(nextJobId, updates.costCodeId);
     let nextWcId = updates.workClassId || '';
     let nextStart = updates.startTime || entry.startTime;
     let nextEnd = updates.endTime || entry.endTime;
 
-    if (nextPay !== 'PTO') {
+    if (!isLeave) {
       const check = validateHierarchy({
         jobId: nextJobId,
         workClassId: nextWcId,
@@ -2874,18 +3101,20 @@
       nextWcId = '';
       if (updates.ptoHours !== undefined && updates.ptoHours !== null && updates.ptoHours !== '') {
         const hrsNum = Math.max(0, +Number(updates.ptoHours).toFixed(2));
-        if (hrsNum <= 0) return { ok: false, error: 'PTO hours must be greater than 0.' };
+        if (hrsNum <= 0) return { ok: false, error: 'Hours must be greater than 0.' };
         const win = hoursToPtoWindow(hrsNum);
         nextStart = win.startTime;
         nextEnd = win.endTime;
       }
-      const nextHrs = calcEntryHours({ startTime: nextStart, endTime: nextEnd, payId: 'PTO', unpaidBreakMin: 0 });
-      const wk = getEmployeeWeekHours(nextEmpId, nextDate, entry.id);
-      if (wk.combinedHours + nextHrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
-        return {
-          ok: false,
-          error: `PTO is capped at 40.00 combined hours/week (${wk.combinedHours.toFixed(2)}h already logged; max ${wk.remainingPtoRoom.toFixed(2)}h PTO allowed).`
-        };
+      if (isPtoBankPayId(nextPay)) {
+        const nextHrs = calcEntryHours({ startTime: nextStart, endTime: nextEnd, payId: nextPay, unpaidBreakMin: 0 });
+        const wk = getEmployeeWeekHours(nextEmpId, nextDate, entry.id);
+        if (wk.combinedHours + nextHrs > PTO_WEEKLY_COMBINED_CAP + 0.001) {
+          return {
+            ok: false,
+            error: `PTO is capped at 40.00 combined hours/week (${wk.combinedHours.toFixed(2)}h already logged; max ${wk.remainingPtoRoom.toFixed(2)}h PTO allowed).`
+          };
+        }
       }
     }
 
@@ -2895,11 +3124,11 @@
       date: nextDate,
       startTime: nextStart,
       endTime: nextEnd,
-      unpaidBreakMin: nextPay === 'PTO' ? 0 : Math.max(0, Number(updates.unpaidBreakMin) || 0),
+      unpaidBreakMin: isLeave ? 0 : Math.max(0, Number(updates.unpaidBreakMin) || 0),
       payId: nextPay,
       jobId: nextJobId,
       workClassId: nextWcId,
-      costCodeId: nextPay === 'PTO' ? '' : (nextCcId || ''),
+      costCodeId: isLeave ? '' : (nextCcId || ''),
       notes: updates.notes != null ? String(updates.notes).trim() : entry.notes,
       version: prevVersion + 1,
       deviceId: getDeviceId(),
@@ -3181,7 +3410,7 @@
   }
 
   async function saveTimeRules(partialRules) {
-    tkState.rules = {
+    const merged = {
       ...tkState.rules,
       ...partialRules,
       ptoPolicy: {
@@ -3189,11 +3418,69 @@
         ...(partialRules.ptoPolicy || {})
       }
     };
+    tkState.rules = mergeRulesWithDefaults(merged);
+    tkState.outbox = tkState.outbox.filter((o) => o.type !== 'UPSERT_RULES');
     queueOutboxOp({ type: 'UPSERT_RULES', rules: tkState.rules });
-    recordAudit('RULES', 'UPDATE_RULES', 'Updated timekeeping & PTO settings');
+    recordAudit('RULES', 'UPDATE_RULES', 'Updated timekeeping, rounding, holiday & PTO settings');
     await persistLocal();
     emitChange();
     flushOutbox();
+  }
+
+  function getWeekAuditNotes(weekOffset = 0) {
+    const { startDate } = getWeekBounds(weekOffset);
+    const wkMap = tkState.auditNotes && tkState.auditNotes[startDate];
+    return (wkMap && typeof wkMap === 'object') ? wkMap : {};
+  }
+
+  function getEmployeeAuditNote(empId, weekOffset = 0) {
+    const wkMap = getWeekAuditNotes(weekOffset);
+    const rec = wkMap[empId];
+    return rec && typeof rec.note === 'string' ? rec.note : '';
+  }
+
+  async function saveEmployeeAuditNote(empId, noteText, weekOffset = 0) {
+    if (!canManageCrewTime()) {
+      return { ok: false, error: 'Only supervisors, PMs, or admins can save office audit notes.' };
+    }
+    if (!empId) return { ok: false, error: 'Select an employee.' };
+    const { startDate, label } = getWeekBounds(weekOffset);
+    const clean = String(noteText || '').trim();
+    if (!tkState.auditNotes || typeof tkState.auditNotes !== 'object') {
+      tkState.auditNotes = {};
+    }
+    if (!tkState.auditNotes[startDate] || typeof tkState.auditNotes[startDate] !== 'object') {
+      tkState.auditNotes[startDate] = {};
+    }
+    const actor = getActiveEmployee()?.full_name || 'Admin';
+    if (clean) {
+      tkState.auditNotes[startDate][empId] = {
+        note: clean,
+        updatedBy: actor,
+        updatedAt: new Date().toISOString()
+      };
+    } else {
+      delete tkState.auditNotes[startDate][empId];
+      if (Object.keys(tkState.auditNotes[startDate]).length === 0) {
+        delete tkState.auditNotes[startDate];
+      }
+    }
+
+    tkState.outbox = tkState.outbox.filter((o) => o.type !== 'UPSERT_AUDIT_NOTES');
+    queueOutboxOp({
+      type: 'UPSERT_AUDIT_NOTES',
+      auditNotes: JSON.parse(JSON.stringify(tkState.auditNotes))
+    });
+    const empName = findEmployee(empId)?.full_name || empId;
+    recordAudit(
+      empId,
+      clean ? 'AUDIT_NOTE_SAVE' : 'AUDIT_NOTE_CLEAR',
+      `${clean ? 'Saved' : 'Cleared'} office audit note for ${empName} (${label})${clean ? `: ${clean}` : ''}`
+    );
+    await persistLocal();
+    emitChange();
+    flushOutbox();
+    return { ok: true };
   }
 
   async function toggleJobPrevailingWage(jobId) {
@@ -3296,7 +3583,7 @@
   // 10B. OVERLAP DETECTOR, BUSYBUSY EXCEPTIONS & SUPERVISOR RESOLUTION
   // =========================================================================
   function getEntryMinuteRange(te) {
-    if (!te || te.payId === 'PTO') return null;
+    if (!te || isLeavePayId(te.payId)) return null;
     const s = parseTimeToMinutes(te.startTime);
     let e = parseTimeToMinutes(te.endTime);
     if (!Number.isFinite(s) || !Number.isFinite(e)) return null;
@@ -3315,7 +3602,7 @@
     entries.forEach((te) => {
       if (te.conflictOfId && te.status === 'Needs Review') conflictCopies.push(te);
       if (te.lateSubmissionFlag && te.status === 'Needs Review') lateQuarantines.push(te);
-      if (te.payId === 'PTO' || te.status === 'Requested') return;
+      if (isLeavePayId(te.payId) || te.status === 'Requested') return;
       const key = `${te.employeeId}__${te.date}`;
       if (!byEmpDate.has(key)) byEmpDate.set(key, []);
       byEmpDate.get(key).push(te);
@@ -3397,7 +3684,7 @@
     if (te.lateSubmissionFlag && te.status === 'Needs Review') {
       badges.push({ key: 'late', label: 'Late Locked-Period', severity: 'danger' });
     }
-    if (te.payId !== 'PTO' && calcEntryHours(te) > MAX_SHIFT_HOURS_FLAG) {
+    if (!isLeavePayId(te.payId) && calcEntryHours(te) > MAX_SHIFT_HOURS_FLAG) {
       badges.push({ key: 'long_shift', label: `Long Shift (>12h)`, severity: 'warn' });
     }
     if (te.geofenceFlag) {
@@ -3632,46 +3919,1043 @@
     return { ok: true, count: rows.length };
   }
 
+  function downloadBlobFile(filename, blob) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  function formatSageDateMDY(isoDateStr) {
+    const [y, m, d] = String(isoDateStr || '').split('-');
+    return (m && d && y) ? `${m}-${d}-${y}` : String(isoDateStr || '');
+  }
+
+  function formatPdfEntryDate(isoDateStr) {
+    const dt = parseIsoDateLocal(isoDateStr);
+    if (!dt) return String(isoDateStr || '');
+    return dt.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+  }
+
+  function isDateInHolidayList(isoDateStr, list) {
+    if (!isoDateStr || !Array.isArray(list)) return false;
+    return list.includes(isoDateStr);
+  }
+
+  function classifyEntryForSage(te) {
+    const pay = normalizePayId(te.payId);
+    const emp = findEmployee(te.employeeId) || { id: te.employeeId, full_name: te.employeeId, sage_emp_id: te.employeeId };
+    const job = findJob(te.jobId);
+    const cc = findCostCode(te.costCodeId);
+    const wc = findWorkClass(te.jobId, te.workClassId);
+
+    const sageEmpId = cleanSageCell(emp.sage_emp_id || te.employeeId || '');
+    const empName = String(emp.full_name || te.employeeId || '').trim();
+    const jobNum = cleanSageCell(job?.isCustom ? job.name : (job?.sage_job_number || ''));
+    const jobName = String(job?.name || '').trim();
+    const jobNameLower = jobName.toLowerCase();
+    const ccCode = cleanSageCell(cc?.isCustom ? cc.name : (cc?.sage_cost_code || ''));
+    const ccName = String(cc?.name || '').trim();
+    const ccNameLower = ccName.toLowerCase();
+
+    if (pay === 'VAC') {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'LEAVE', basePayId: '9', sageJob: '', sageCc: '', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+    if (pay === 'PTO') {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'LEAVE', basePayId: '22', sageJob: '', sageCc: '', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+    if (pay === 'HOL') {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'LEAVE', basePayId: '23', sageJob: '', sageCc: '', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+
+    // Special overhead & travel cost codes
+    if (ccCode === '15' || /\bdrive\s*time\b/i.test(ccNameLower)) {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'DRIVE', basePayId: '15', sageJob: jobNum, sageCc: '1200', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+    if (ccCode === '16' || /\bride\s*time\b/i.test(ccNameLower)) {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'RIDE', basePayId: '16', sageJob: jobNum, sageCc: '1200', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+    if (ccCode === '50.5' || (jobNameLower.includes('otc') && jobNameLower.includes('teacher')) || /otc.*teacher/i.test(ccNameLower)) {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'OTC_TEACHER', basePayId: '50.5', sageJob: '', sageCc: '', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+    if (ccCode === '51' || (jobNameLower.includes('otc') && jobNameLower.includes('student')) || /otc.*student/i.test(ccNameLower)) {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'OTC_STUDENT', basePayId: '51', sageJob: '', sageCc: '', certClass: '',
+        otEligible: false, pwDailyOt: false, isPW: false
+      };
+    }
+    if (ccCode === '4' || jobNameLower === 'office') {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'OFFICE', basePayId: '4', sageJob: '', sageCc: '', certClass: '',
+        otEligible: true, pwDailyOt: false, isPW: false
+      };
+    }
+    if (ccCode === '1' || jobNameLower === 'shop') {
+      return {
+        emp, sageEmpId, empName, job, cc, wc,
+        kind: 'SHOP', basePayId: '1', sageJob: '', sageCc: '', certClass: '',
+        otEligible: true, pwDailyOt: false, isPW: false
+      };
+    }
+
+    const isPW = Boolean(job && job.is_prevailing_wage);
+    const certClass = isPW && wc ? cleanSageCell(normalizeSageWorkClassCode(wc.code)) : '';
+    return {
+      emp, sageEmpId, empName, job, cc, wc,
+      kind: isPW ? 'PW' : 'JOB',
+      basePayId: '1',
+      sageJob: jobNum,
+      sageCc: ccCode,
+      certClass,
+      otEligible: true,
+      pwDailyOt: isPW,
+      isPW
+    };
+  }
+
+  // Full Sage 300 CRE Payroll Engine (Sun-Sat week, NightShiftFixer overnight effective date,
+  // pre-OT exclusion of Unpaid/98/99, Sunday DT=3, PW/ACT Holiday DT=3, Daily PW >10h OT=2,
+  // Weekly >40h OT=2 including Shop 1 & Office 4 and excluding Drive 15/Ride 16/OTC 50.5/51/Leave)
+  function computeSagePayrollDataset(weekOffset = 0) {
+    const bounds = getWeekBounds(weekOffset);
+    const bufStart = addDaysIso(bounds.startDate, -1);
+    const bufEnd = addDaysIso(bounds.endDate, 1);
+    const pwHolidays = normalizeHolidayList(tkState.rules?.pwHolidays, DEFAULT_PW_HOLIDAYS);
+    const actHolidays = normalizeHolidayList(tkState.rules?.actHolidays, DEFAULT_ACT_HOLIDAYS);
+    const auditNotes = getWeekAuditNotes(weekOffset);
+
+    const rawInWindow = tkState.timeEntries
+      .filter((te) => te.status !== 'Requested' && te.date >= bufStart && te.date <= bufEnd)
+      .slice()
+      .sort((a, b) => {
+        const eCmp = String(a.employeeId || '').localeCompare(String(b.employeeId || ''));
+        if (eCmp !== 0) return eCmp;
+        const dCmp = String(a.date || '').localeCompare(String(b.date || ''));
+        if (dCmp !== 0) return dCmp;
+        return String(a.startTime || '').localeCompare(String(b.startTime || ''));
+      });
+
+    // Determine effectiveDate per entry (supports single overnight shifts crossing midnight
+    // AND manually split contiguous midnight chains ending at 23:59/00:00 -> starting at 00:00)
+    const effectiveDateById = new Map();
+    const byEmpWindow = new Map();
+    rawInWindow.forEach((te) => {
+      if (!byEmpWindow.has(te.employeeId)) byEmpWindow.set(te.employeeId, []);
+      byEmpWindow.get(te.employeeId).push(te);
+    });
+
+    byEmpWindow.forEach((list) => {
+      // First pass: handle single entries where endTime < startTime
+      list.forEach((te) => {
+        let eff = te.date;
+        if (!isLeavePayId(te.payId)) {
+          const sMin = parseTimeToMinutes(te.startTime);
+          const eMin = parseTimeToMinutes(te.endTime);
+          if (eMin < sMin && !(te.startTime === te.endTime)) {
+            const day1Min = 1440 - sMin;
+            const day2Min = eMin;
+            eff = day1Min >= day2Min ? te.date : addDaysIso(te.date, 1);
+          }
+        }
+        effectiveDateById.set(te.id, eff);
+      });
+
+      // Second pass: handle contiguous split chains across midnight (day1 ending 23:59/00:00 -> day2 starting 00:00)
+      for (let i = 1; i < list.length; i++) {
+        const cur = list[i];
+        const prev = list[i - 1];
+        if (isLeavePayId(cur.payId) || isLeavePayId(prev.payId)) continue;
+        if (cur.startTime === '00:00' && addDaysIso(prev.date, 1) === cur.date &&
+            (prev.endTime === '23:59' || prev.endTime === '00:00' || prev.endTime === '24:00')) {
+          // Walk backwards for contiguous day1 entries & forwards for contiguous day2 entries
+          let d1Start = i - 1;
+          while (d1Start > 0 && !isLeavePayId(list[d1Start - 1].payId) &&
+                 list[d1Start - 1].date === prev.date && list[d1Start - 1].endTime === list[d1Start].startTime) {
+            d1Start -= 1;
+          }
+          let d2End = i;
+          while (d2End + 1 < list.length && !isLeavePayId(list[d2End + 1].payId) &&
+                 list[d2End + 1].date === cur.date && list[d2End].endTime === list[d2End + 1].startTime) {
+            d2End += 1;
+          }
+          let d1Min = 0;
+          for (let k = d1Start; k <= i - 1; k++) d1Min += calcEntryMinutes(list[k]);
+          let d2Min = 0;
+          for (let k = i; k <= d2End; k++) d2Min += calcEntryMinutes(list[k]);
+          const chosen = d1Min >= d2Min ? prev.date : cur.date;
+          for (let k = d1Start; k <= d2End; k++) effectiveDateById.set(list[k].id, chosen);
+        }
+      }
+    });
+
+    const paidCandidates = [];
+    const omittedEntries = [];
+
+    rawInWindow.forEach((te) => {
+      const effectiveDate = effectiveDateById.get(te.id) || te.date;
+      if (effectiveDate < bounds.startDate || effectiveDate > bounds.endDate) return;
+
+      const totalMin = calcEntryMinutes(te);
+      if (isNonpaidAbsenceEntry(te)) {
+        omittedEntries.push({
+          entry: te,
+          effectiveDate,
+          minutes: totalMin,
+          hours: +(totalMin / 60).toFixed(2)
+        });
+        return;
+      }
+
+      if (totalMin <= 0) return;
+
+      const meta = classifyEntryForSage(te);
+      paidCandidates.push({
+        entry: te,
+        effectiveDate,
+        startTime: te.startTime || '00:00',
+        endTime: te.endTime || '00:00',
+        minutes: totalMin,
+        hours: +(totalMin / 60).toFixed(2),
+        ...meta
+      });
+    });
+
+    // Sort by Sage Employee ID (text ascending, matching Sage/IT1.01), then effectiveDate, startTime, endTime
+    paidCandidates.sort((a, b) => {
+      const empCmp = String(a.sageEmpId).localeCompare(String(b.sageEmpId));
+      if (empCmp !== 0) return empCmp;
+      const dtCmp = String(a.effectiveDate).localeCompare(String(b.effectiveDate));
+      if (dtCmp !== 0) return dtCmp;
+      const stCmp = String(a.startTime).localeCompare(String(b.startTime));
+      if (stCmp !== 0) return stCmp;
+      return String(a.endTime).localeCompare(String(b.endTime));
+    });
+
+    // Pass 1 & 2: Sunday DT (Pay ID 3), PW/ACT Holiday DT (Pay ID 3), Daily PW >10h OT (Pay ID 2)
+    const afterDaily = [];
+    const pwDayMinMap = new Map();
+    const PW_DAILY_LIMIT_MIN = 600; // 10.00 hours
+
+    paidCandidates.forEach((row) => {
+      const dtObj = parseIsoDateLocal(row.effectiveDate);
+      const isSunday = Boolean(dtObj && dtObj.getDay() === 0);
+      const isHoliday = row.isPW
+        ? isDateInHolidayList(row.effectiveDate, pwHolidays)
+        : isDateInHolidayList(row.effectiveDate, actHolidays);
+
+      // All Sunday worked time (PW or non-PW) & Holiday worked time -> Pay ID 3 (Double Time)
+      if (row.otEligible && (isSunday || isHoliday)) {
+        afterDaily.push({
+          ...row,
+          sagePayId: '3',
+          isDoubleTime: true,
+          isDailyPwOt: false
+        });
+        return;
+      }
+
+      if (row.pwDailyOt) {
+        const key = `${row.sageEmpId}__${row.effectiveDate}`;
+        const prevMin = pwDayMinMap.get(key) || 0;
+        if (prevMin >= PW_DAILY_LIMIT_MIN) {
+          afterDaily.push({
+            ...row,
+            sagePayId: '2',
+            isDoubleTime: false,
+            isDailyPwOt: true
+          });
+        } else if (prevMin + row.minutes > PW_DAILY_LIMIT_MIN) {
+          const regMin = PW_DAILY_LIMIT_MIN - prevMin;
+          const otMin = row.minutes - regMin;
+          if (regMin > 0) {
+            afterDaily.push({
+              ...row,
+              minutes: regMin,
+              hours: +(regMin / 60).toFixed(2),
+              sagePayId: row.basePayId,
+              isDoubleTime: false,
+              isDailyPwOt: false
+            });
+          }
+          if (otMin > 0) {
+            afterDaily.push({
+              ...row,
+              minutes: otMin,
+              hours: +(otMin / 60).toFixed(2),
+              sagePayId: '2',
+              isDoubleTime: false,
+              isDailyPwOt: true
+            });
+          }
+          pwDayMinMap.set(key, PW_DAILY_LIMIT_MIN);
+        } else {
+          pwDayMinMap.set(key, prevMin + row.minutes);
+          afterDaily.push({
+            ...row,
+            sagePayId: row.basePayId,
+            isDoubleTime: false,
+            isDailyPwOt: false
+          });
+        }
+        return;
+      }
+
+      afterDaily.push({
+        ...row,
+        sagePayId: row.basePayId,
+        isDoubleTime: false,
+        isDailyPwOt: false
+      });
+    });
+
+    // Pass 3: Weekly >40h Regular OT (Pay ID 2) — includes Job, PW reg, Shop 1, Office 4;
+    // excludes Drive 15, Ride 16, OTC 50.5/51, Leave 9/22/23, Daily PW OT, Sunday/Holiday DT
+    const sageLines = [];
+    const weeklyRegMinMap = new Map();
+    const WEEKLY_REG_LIMIT_MIN = 2400; // 40.00 hours
+
+    afterDaily.forEach((row) => {
+      if (row.isDoubleTime || row.isDailyPwOt || !row.otEligible) {
+        sageLines.push(row);
+        return;
+      }
+
+      const prevMin = weeklyRegMinMap.get(row.sageEmpId) || 0;
+      if (prevMin >= WEEKLY_REG_LIMIT_MIN) {
+        sageLines.push({ ...row, sagePayId: '2' });
+      } else if (prevMin + row.minutes > WEEKLY_REG_LIMIT_MIN) {
+        const regMin = WEEKLY_REG_LIMIT_MIN - prevMin;
+        const otMin = row.minutes - regMin;
+        if (regMin > 0) {
+          sageLines.push({
+            ...row,
+            minutes: regMin,
+            hours: +(regMin / 60).toFixed(2),
+            sagePayId: row.basePayId
+          });
+        }
+        if (otMin > 0) {
+          sageLines.push({
+            ...row,
+            minutes: otMin,
+            hours: +(otMin / 60).toFixed(2),
+            sagePayId: '2'
+          });
+        }
+        weeklyRegMinMap.set(row.sageEmpId, WEEKLY_REG_LIMIT_MIN);
+      } else {
+        weeklyRegMinMap.set(row.sageEmpId, prevMin + row.minutes);
+        sageLines.push(row);
+      }
+    });
+
+    // Build Audit Aggregations (by Pay ID, by Employee, and Daily PW Hours Sun-Sat)
+    const payIdOrder = ['1', '2', '3', '4', '9', '15', '16', '22', '23', '50.5', '51'];
+    const payIdTotals = {};
+    const payIdCounts = {};
+    payIdOrder.forEach((pid) => { payIdTotals[pid] = 0; payIdCounts[pid] = 0; });
+
+    const empMap = new Map();
+    const ensureEmpBucket = (empId, sageEmpId, empName) => {
+      if (!empMap.has(empId)) {
+        const byPay = {};
+        payIdOrder.forEach((pid) => { byPay[pid] = 0; });
+        const pwByDay = {};
+        bounds.days.forEach((d) => { pwByDay[d] = 0; });
+        empMap.set(empId, {
+          employeeId: empId,
+          sageEmpId,
+          empName,
+          byPay,
+          paidTotal: 0,
+          unpaidOmitted: 0,
+          pwByDay,
+          pwTotal: 0,
+          pwDailyOt: 0,
+          auditNote: auditNotes[empId]?.note || ''
+        });
+      }
+      return empMap.get(empId);
+    };
+
+    sageLines.forEach((line) => {
+      const pid = String(line.sagePayId || '1');
+      if (payIdTotals[pid] === undefined) { payIdTotals[pid] = 0; payIdCounts[pid] = 0; }
+      payIdTotals[pid] = +(payIdTotals[pid] + line.hours).toFixed(2);
+      payIdCounts[pid] += 1;
+
+      const b = ensureEmpBucket(line.entry.employeeId, line.sageEmpId, line.empName);
+      b.byPay[pid] = +((b.byPay[pid] || 0) + line.hours).toFixed(2);
+      b.paidTotal = +(b.paidTotal + line.hours).toFixed(2);
+
+      if (line.isPW && line.certClass) {
+        b.pwByDay[line.effectiveDate] = +((b.pwByDay[line.effectiveDate] || 0) + line.hours).toFixed(2);
+        b.pwTotal = +(b.pwTotal + line.hours).toFixed(2);
+        if (line.isDailyPwOt) {
+          b.pwDailyOt = +(b.pwDailyOt + line.hours).toFixed(2);
+        }
+      }
+    });
+
+    let totalUnpaidOmitted = 0;
+    omittedEntries.forEach((om) => {
+      const emp = findEmployee(om.entry.employeeId) || { id: om.entry.employeeId, full_name: om.entry.employeeId };
+      const b = ensureEmpBucket(om.entry.employeeId, cleanSageCell(emp.sage_emp_id || emp.id), String(emp.full_name || emp.id));
+      b.unpaidOmitted = +(b.unpaidOmitted + om.hours).toFixed(2);
+      totalUnpaidOmitted = +(totalUnpaidOmitted + om.hours).toFixed(2);
+    });
+
+    const empRows = Array.from(empMap.values()).sort((a, b) =>
+      String(a.empName).localeCompare(String(b.empName), undefined, { sensitivity: 'base' })
+    );
+    const grandPaidTotal = +Object.values(payIdTotals).reduce((s, v) => s + v, 0).toFixed(2);
+
+    return {
+      bounds,
+      sageLines,
+      omittedEntries,
+      payIdOrder,
+      payIdTotals,
+      payIdCounts,
+      empRows,
+      grandPaidTotal,
+      totalUnpaidOmitted
+    };
+  }
+
+  // Exact 7-Column Sage 300 CRE Import (.TXT, headerless CRLF)
+  // Format: MM-DD-YYYY,SageEmpID,Job,CostCode,CertClass,PayID,Units.00
   function exportSageTimeTxt(weekOffset = 0) {
     const diag = detectTimeConflictsAndOverlaps(weekOffset);
     if (diag.blockingCount > 0) {
       notify(`Export blocked: resolve ${diag.blockingCount} overlap/conflict exception(s) in this week first.`, true);
       return 0;
     }
-    const { bounds, entries } = computeWeeklyHoursSummary(weekOffset);
-    const lines = entries.map((te) => {
-      const emp = findEmployee(te.employeeId);
+    const ds = computeSagePayrollDataset(weekOffset);
+    if (ds.sageLines.length === 0) {
+      notify('No paid time entries found in this pay period to export.', true);
+      return 0;
+    }
+    const lines = ds.sageLines.map((l) => [
+      formatSageDateMDY(l.effectiveDate),
+      l.sageEmpId,
+      l.sageJob,
+      l.sageCc,
+      l.certClass,
+      l.sagePayId,
+      l.hours.toFixed(2)
+    ].join(','));
+
+    downloadTextFile(
+      `ACT_Sage300_Payroll_${ds.bounds.startDate}_to_${ds.bounds.endDate}.txt`,
+      lines.join('\r\n')
+    );
+    recordAudit('PAYROLL', 'EXPORT_SAGE_TXT', `Exported ${lines.length} Sage 300 lines (${ds.grandPaidTotal.toFixed(2)}h) for ${ds.bounds.label}`);
+    persistLocal();
+    flushOutbox();
+    return lines.length;
+  }
+
+  // Payroll Audit .CSV matching Weekly Checklist (Pay ID Summary + Hours by Employee + Daily PW Hours)
+  function exportPayrollAuditCsv(weekOffset = 0) {
+    const diag = detectTimeConflictsAndOverlaps(weekOffset);
+    if (diag.blockingCount > 0) {
+      notify(`Export blocked: resolve ${diag.blockingCount} overlap/conflict exception(s) in this week first.`, true);
+      return 0;
+    }
+    const ds = computeSagePayrollDataset(weekOffset);
+    const escCsv = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+    const payNames = {
+      '1': 'Regular (Jobs / Shop)',
+      '2': 'Overtime (1.5x)',
+      '3': 'Double Time (Sunday / Holiday)',
+      '4': 'Office',
+      '9': 'Vacation / Field PTO',
+      '15': 'Drive Time',
+      '16': 'Ride Time',
+      '22': 'Personal Time (PTO)',
+      '23': 'Holiday',
+      '50.5': 'OTC Teacher',
+      '51': 'OTC Student'
+    };
+
+    const out = [];
+    out.push([escCsv('ACT PAYROLL AUDIT SUMMARY'), escCsv(ds.bounds.label), escCsv(getRoundingIntervalMin() === 6 ? '6-Min Rounded (0.1h)' : 'Exact Minutes')].join(','));
+    out.push('');
+    out.push(['Pay_ID', 'Description', 'Hours', 'Line_Count'].join(','));
+    ds.payIdOrder.forEach((pid) => {
+      out.push([
+        escCsv(pid),
+        escCsv(payNames[pid] || pid),
+        (ds.payIdTotals[pid] || 0).toFixed(2),
+        ds.payIdCounts[pid] || 0
+      ].join(','));
+    });
+    out.push([escCsv('PAID_TOTAL'), escCsv('Total Paid Hours (Matches Sage .TXT)'), ds.grandPaidTotal.toFixed(2), ds.sageLines.length].join(','));
+    out.push([escCsv('UNPAID'), escCsv('Unpaid / 98 / 99 (Omitted from Sage .TXT)'), ds.totalUnpaidOmitted.toFixed(2), ds.omittedEntries.length].join(','));
+
+    out.push('');
+    out.push(escCsv('HOURS BY EMPLOYEE & SAGE PAY ID'));
+    out.push([
+      'Sage_Emp_ID', 'Employee_Name',
+      '1_Reg', '2_OT', '3_DT', '4_Office', '9_Vac', '15_Drive', '16_Ride',
+      '22_PTO', '23_Hol', '50.5_OTC_Tchr', '51_OTC_Stud',
+      'Paid_Total', 'Unpaid_Omitted', 'Office_Audit_Note'
+    ].join(','));
+
+    ds.empRows.forEach((r) => {
+      out.push([
+        escCsv(r.sageEmpId),
+        escCsv(r.empName),
+        (r.byPay['1'] || 0).toFixed(2),
+        (r.byPay['2'] || 0).toFixed(2),
+        (r.byPay['3'] || 0).toFixed(2),
+        (r.byPay['4'] || 0).toFixed(2),
+        (r.byPay['9'] || 0).toFixed(2),
+        (r.byPay['15'] || 0).toFixed(2),
+        (r.byPay['16'] || 0).toFixed(2),
+        (r.byPay['22'] || 0).toFixed(2),
+        (r.byPay['23'] || 0).toFixed(2),
+        (r.byPay['50.5'] || 0).toFixed(2),
+        (r.byPay['51'] || 0).toFixed(2),
+        r.paidTotal.toFixed(2),
+        r.unpaidOmitted.toFixed(2),
+        escCsv(r.auditNote)
+      ].join(','));
+    });
+
+    out.push([
+      escCsv(''),
+      escCsv('GRAND TOTAL'),
+      (ds.payIdTotals['1'] || 0).toFixed(2),
+      (ds.payIdTotals['2'] || 0).toFixed(2),
+      (ds.payIdTotals['3'] || 0).toFixed(2),
+      (ds.payIdTotals['4'] || 0).toFixed(2),
+      (ds.payIdTotals['9'] || 0).toFixed(2),
+      (ds.payIdTotals['15'] || 0).toFixed(2),
+      (ds.payIdTotals['16'] || 0).toFixed(2),
+      (ds.payIdTotals['22'] || 0).toFixed(2),
+      (ds.payIdTotals['23'] || 0).toFixed(2),
+      (ds.payIdTotals['50.5'] || 0).toFixed(2),
+      (ds.payIdTotals['51'] || 0).toFixed(2),
+      ds.grandPaidTotal.toFixed(2),
+      ds.totalUnpaidOmitted.toFixed(2),
+      escCsv('')
+    ].join(','));
+
+    // Section 3: Daily Prevailing Wage Hours by Employee (Sun–Sat)
+    out.push('');
+    out.push(escCsv('DAILY PREVAILING WAGE HOURS BY EMPLOYEE (SUN-SAT)'));
+    const dayLabels = ds.bounds.days.map((d) => formatPdfEntryDate(d));
+    out.push(['Sage_Emp_ID', 'Employee_Name', ...dayLabels.map(escCsv), 'PW_Total', 'PW_Daily_OT'].join(','));
+
+    const pwEmps = ds.empRows.filter((r) => r.pwTotal > 0);
+    const pwDayTotals = ds.bounds.days.map(() => 0);
+    let pwGrand = 0;
+    let pwDailyOtGrand = 0;
+
+    pwEmps.forEach((r) => {
+      const dayVals = ds.bounds.days.map((d, idx) => {
+        const v = r.pwByDay[d] || 0;
+        pwDayTotals[idx] = +(pwDayTotals[idx] + v).toFixed(2);
+        return v.toFixed(2);
+      });
+      pwGrand = +(pwGrand + r.pwTotal).toFixed(2);
+      pwDailyOtGrand = +(pwDailyOtGrand + r.pwDailyOt).toFixed(2);
+      out.push([
+        escCsv(r.sageEmpId),
+        escCsv(r.empName),
+        ...dayVals,
+        r.pwTotal.toFixed(2),
+        r.pwDailyOt.toFixed(2)
+      ].join(','));
+    });
+
+    out.push([
+      escCsv(''),
+      escCsv('PW GRAND TOTAL'),
+      ...pwDayTotals.map((v) => v.toFixed(2)),
+      pwGrand.toFixed(2),
+      pwDailyOtGrand.toFixed(2)
+    ].join(','));
+
+    downloadTextFile(
+      `ACT_Payroll_Audit_${ds.bounds.startDate}_to_${ds.bounds.endDate}.csv`,
+      out.join('\r\n'),
+      'text/csv;charset=utf-8'
+    );
+    recordAudit('PAYROLL', 'EXPORT_AUDIT_CSV', `Exported Payroll Audit CSV (${ds.empRows.length} employees) for ${ds.bounds.label}`);
+    persistLocal();
+    flushOutbox();
+    return ds.empRows.length;
+  }
+
+  // BusyBusy-Layout Time Cards PDF (100% Client-Side via vendored vendor/pdf-lib.min.js)
+  async function ensureTkPdfLib() {
+    if (window.PDFLib && window.PDFLib.PDFDocument) return window.PDFLib;
+    await new Promise((resolve, reject) => {
+      const sc = document.createElement('script');
+      sc.src = './vendor/pdf-lib.min.js';
+      sc.onload = resolve;
+      sc.onerror = () => reject(new Error('Could not load vendor/pdf-lib.min.js'));
+      document.head.appendChild(sc);
+    });
+    if (!window.PDFLib || !window.PDFLib.PDFDocument) {
+      throw new Error('PDFLib failed to initialize.');
+    }
+    return window.PDFLib;
+  }
+
+  function sanitizePdfAscii(str) {
+    return String(str ?? '')
+      .replace(/[\u2018\u2019]/g, "'")
+      .replace(/[\u201C\u201D]/g, '"')
+      .replace(/[\u2013\u2014]/g, '-')
+      .replace(/\u2022/g, '-')
+      .replace(/[^\x20-\x7E]/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function wrapPdfText(text, font, fontSize, maxWidth) {
+    const clean = sanitizePdfAscii(text);
+    if (!clean) return [];
+    const words = clean.split(' ');
+    const lines = [];
+    let current = '';
+    for (const word of words) {
+      const candidate = current ? `${current} ${word}` : word;
+      if (font.widthOfTextAtSize(candidate, fontSize) <= maxWidth) {
+        current = candidate;
+      } else {
+        if (current) lines.push(current);
+        if (font.widthOfTextAtSize(word, fontSize) <= maxWidth) {
+          current = word;
+        } else {
+          let chunk = '';
+          for (const ch of word) {
+            if (font.widthOfTextAtSize(chunk + ch, fontSize) <= maxWidth) {
+              chunk += ch;
+            } else {
+              if (chunk) lines.push(chunk);
+              chunk = ch;
+            }
+          }
+          current = chunk;
+        }
+      }
+    }
+    if (current) lines.push(current);
+    return lines;
+  }
+
+  async function exportTimeCardsPdf(weekOffset = 0) {
+    const diag = detectTimeConflictsAndOverlaps(weekOffset);
+    if (diag.blockingCount > 0) {
+      notify(`Export blocked: resolve ${diag.blockingCount} overlap/conflict exception(s) in this week first.`, true);
+      return 0;
+    }
+
+    const bounds = getWeekBounds(weekOffset);
+    const auditNotes = getWeekAuditNotes(weekOffset);
+    const roundingMin = getRoundingIntervalMin();
+    const weekEntries = getEntriesForWeek(weekOffset).filter((te) => te.status !== 'Requested');
+
+    const empGroupsMap = new Map();
+    const ensureGroup = (empId) => {
+      if (!empGroupsMap.has(empId)) {
+        const emp = findEmployee(empId) || { id: empId, full_name: empId };
+        empGroupsMap.set(empId, {
+          empId,
+          empName: String(emp.full_name || empId).trim(),
+          sageEmpId: String(emp.sage_emp_id || '').trim(),
+          paidMin: 0,
+          unpaidMin: 0,
+          auditNote: auditNotes[empId]?.note || '',
+          auditBy: auditNotes[empId]?.updatedBy || '',
+          rows: []
+        });
+      }
+      return empGroupsMap.get(empId);
+    };
+
+    Object.keys(auditNotes).forEach((empId) => {
+      if (auditNotes[empId]?.note) ensureGroup(empId);
+    });
+
+    weekEntries.forEach((te) => {
+      const grp = ensureGroup(te.employeeId);
+      const pay = normalizePayId(te.payId);
+      const isLeave = isLeavePayId(pay);
+      const isNonpaid = isNonpaidAbsenceEntry(te);
+      const totalMin = calcEntryMinutes(te);
       const job = findJob(te.jobId);
       const cc = findCostCode(te.costCodeId);
       const wc = findWorkClass(te.jobId, te.workClassId);
-      const hrs = calcEntryHours(te);
-      const [y, m, d] = String(te.date || '').split('-');
-      const sageDate = (m && d && y) ? `${m}/${d}/${y}` : te.date;
-      const sageEmp = cleanSageCell(emp?.sage_emp_id || te.employeeId || '');
-      const sageJob = cleanSageCell(
-        job?.isCustom ? job.name : (job?.sage_job_number || te.jobId || '')
-      );
-      const sageCc = cleanSageCell(
-        cc?.isCustom ? cc.name : (cc?.sage_cost_code || (cc?.name ? cc.name.split(/\s+/)[0] : ''))
-      );
-      const cleanNote = cleanSageCell(te.notes || '');
-      return [
-        sageEmp,
-        sageJob,
-        '',
-        sageCc,
-        'L',
-        te.payId || 'REG',
-        hrs.toFixed(2),
-        '',
-        sageDate,
-        (job && job.is_prevailing_wage && wc) ? cleanSageCell(wc.code) : '',
-        '',
-        cleanNote
-      ].join(',');
+
+      if (isNonpaid) grp.unpaidMin += totalMin;
+      else grp.paidMin += totalMin;
+
+      let projectLabel = '';
+      if (!isLeave) {
+        projectLabel = job ? String(job.name || '') : String(te.jobId || '');
+        if (job && job.is_prevailing_wage && wc) {
+          const shortWc = normalizeSageWorkClassCode(wc.code);
+          if (shortWc) projectLabel = `${projectLabel} / ${shortWc}`;
+        }
+      }
+
+      const ccCodeStr = !isLeave && cc ? String(cc.sage_cost_code || '').trim() : '';
+      const ccDescStr = !isLeave && cc ? String(cc.name || '').trim() : '';
+      const ccDescClean = (ccCodeStr && ccDescStr.toLowerCase().startsWith(ccCodeStr.toLowerCase()))
+        ? ccDescStr.slice(ccCodeStr.length).replace(/^[\s\-–—:]+/, '').trim()
+        : ccDescStr;
+
+      const typeLabel = pay === 'VAC' ? 'Vac'
+        : pay === 'PTO' ? 'PTO'
+        : pay === 'HOL' ? 'Hol'
+        : pay === 'UNPAID' ? 'Unpaid'
+        : 'Entry';
+
+      if (isLeave) {
+        grp.rows.push({
+          sortKey: `${te.date}T00:00`,
+          dateStr: formatPdfEntryDate(te.date),
+          totalStr: formatMinutesHHMM(totalMin),
+          startStr: '',
+          endStr: '',
+          breakStr: '',
+          projectStr: '',
+          ccCodeStr: '',
+          ccDescStr: '',
+          typeStr: typeLabel,
+          descStr: te.notes || '',
+          muted: isNonpaid
+        });
+        return;
+      }
+
+      const rawStart = parseTimeToMinutes(te.startTime);
+      const rawEnd = parseTimeToMinutes(te.endTime);
+      const sMin = roundingMin ? roundMinutes(rawStart, roundingMin) : rawStart;
+      const eMin = roundingMin ? roundMinutes(rawEnd, roundingMin) : rawEnd;
+      const brkMin = roundingMin
+        ? roundMinutes(Math.max(0, Number(te.unpaidBreakMin) || 0), roundingMin)
+        : Math.max(0, Number(te.unpaidBreakMin) || 0);
+
+      // Midnight split rendering (11:59 PM* / 12:00 AM*) matching BusyBusy Time Cards PDF
+      if (eMin < sMin && !(te.startTime === te.endTime)) {
+        const part1Raw = Math.max(0, 1440 - sMin);
+        const part1Brk = Math.min(brkMin, part1Raw);
+        const part1Net = Math.max(0, part1Raw - part1Brk);
+        const part2Brk = Math.max(0, brkMin - part1Brk);
+        const part2Net = Math.max(0, eMin - part2Brk);
+        const nextIso = addDaysIso(te.date, 1);
+
+        grp.rows.push({
+          sortKey: `${te.date}T${te.startTime}`,
+          dateStr: formatPdfEntryDate(te.date),
+          totalStr: formatMinutesHHMM(part1Net),
+          startStr: formatTime12hFromMinutes(sMin),
+          endStr: '11:59 PM*',
+          breakStr: formatMinutesHHMM(part1Brk),
+          projectStr: projectLabel,
+          ccCodeStr,
+          ccDescStr: ccDescClean,
+          typeStr: typeLabel,
+          descStr: te.notes || '',
+          muted: isNonpaid
+        });
+        grp.rows.push({
+          sortKey: `${nextIso}T00:00`,
+          dateStr: formatPdfEntryDate(nextIso),
+          totalStr: formatMinutesHHMM(part2Net),
+          startStr: '12:00 AM*',
+          endStr: formatTime12hFromMinutes(eMin),
+          breakStr: formatMinutesHHMM(part2Brk),
+          projectStr: projectLabel,
+          ccCodeStr,
+          ccDescStr: ccDescClean,
+          typeStr: typeLabel,
+          descStr: te.notes || '',
+          muted: isNonpaid
+        });
+      } else {
+        grp.rows.push({
+          sortKey: `${te.date}T${te.startTime || '00:00'}`,
+          dateStr: formatPdfEntryDate(te.date),
+          totalStr: formatMinutesHHMM(totalMin),
+          startStr: formatTime12hFromMinutes(sMin),
+          endStr: formatTime12hFromMinutes(eMin),
+          breakStr: formatMinutesHHMM(brkMin),
+          projectStr: projectLabel,
+          ccCodeStr,
+          ccDescStr: ccDescClean,
+          typeStr: typeLabel,
+          descStr: te.notes || '',
+          muted: isNonpaid
+        });
+      }
     });
-    downloadTextFile(`Sage300_Hours_${bounds.startDate}_to_${bounds.endDate}.txt`, lines.join('\r\n'));
-    return lines.length;
+
+    const groups = Array.from(empGroupsMap.values()).sort((a, b) =>
+      String(a.empName).localeCompare(String(b.empName), undefined, { sensitivity: 'base' })
+    );
+    groups.forEach((g) => g.rows.sort((a, b) => a.sortKey.localeCompare(b.sortKey)));
+
+    if (groups.length === 0) {
+      notify('No timecards found in this pay period.', true);
+      return 0;
+    }
+
+    const { PDFDocument, StandardFonts, rgb } = await ensureTkPdfLib();
+    const pdfDoc = await PDFDocument.create();
+    const fontReg = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+    const fontOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
+
+    const PAGE_W = 612;
+    const PAGE_H = 792;
+    const MARGIN_X = 28;
+    const MARGIN_TOP = 32;
+    const MARGIN_BOT = 34;
+    const CONTENT_W = PAGE_W - MARGIN_X * 2; // 556
+
+    const COLS = [
+      { key: 'date', label: 'Date', w: 54 },
+      { key: 'total', label: 'Total', w: 34 },
+      { key: 'start', label: 'Start', w: 44 },
+      { key: 'end', label: 'End', w: 44 },
+      { key: 'breaks', label: 'Breaks', w: 34 },
+      { key: 'project', label: 'Project', w: 108 },
+      { key: 'costcode', label: 'Cost Code', w: 94 },
+      { key: 'type', label: 'Type', w: 44 },
+      { key: 'desc', label: 'Description', w: 100 }
+    ];
+    let colX = MARGIN_X;
+    COLS.forEach((c) => { c.x = colX; colX += c.w; });
+
+    const C_INK = rgb(0.11, 0.14, 0.2);
+    const C_MUTED = rgb(0.42, 0.46, 0.54);
+    const C_LINE = rgb(0.84, 0.87, 0.9);
+    const C_HEADER_BG = rgb(0.93, 0.95, 0.97);
+    const C_EMP_BG = rgb(0.15, 0.21, 0.32);
+    const C_WHITE = rgb(1, 1, 1);
+    const C_AMBER_BG = rgb(1.0, 0.97, 0.86);
+    const C_AMBER_BDR = rgb(0.88, 0.65, 0.16);
+    const C_AMBER_INK = rgb(0.48, 0.29, 0.04);
+    const C_ZEBRA = rgb(0.975, 0.982, 0.99);
+
+    let page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+    let y = PAGE_H - MARGIN_TOP;
+
+    page.drawText('Time Entries', { x: MARGIN_X, y: y - 14, size: 15, font: fontBold, color: C_INK });
+    const periodText = sanitizePdfAscii(`${bounds.pdfLabel}, ${bounds.endDate.slice(0, 4)}`);
+    page.drawText(periodText, { x: MARGIN_X, y: y - 28, size: 9.5, font: fontReg, color: C_MUTED });
+
+    const metaRight = sanitizePdfAscii(
+      `Advanced Concrete Technology  |  ${roundingMin === 6 ? '6-Min Rounded (0.1h)' : 'Exact Minutes'}`
+    );
+    const metaW = fontReg.widthOfTextAtSize(metaRight, 8.5);
+    page.drawText(metaRight, { x: PAGE_W - MARGIN_X - metaW, y: y - 14, size: 8.5, font: fontReg, color: C_MUTED });
+
+    const genStr = sanitizePdfAscii(`Generated ${new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' })}`);
+    const genW = fontReg.widthOfTextAtSize(genStr, 7.5);
+    page.drawText(genStr, { x: PAGE_W - MARGIN_X - genW, y: y - 26, size: 7.5, font: fontReg, color: C_MUTED });
+
+    y -= 36;
+    page.drawLine({ start: { x: MARGIN_X, y }, end: { x: PAGE_W - MARGIN_X, y }, thickness: 1, color: C_LINE });
+    y -= 10;
+
+    const drawTableHeader = () => {
+      const hdrH = 16;
+      page.drawRectangle({ x: MARGIN_X, y: y - hdrH, width: CONTENT_W, height: hdrH, color: C_HEADER_BG });
+      COLS.forEach((c) => {
+        page.drawText(c.label, { x: c.x + 3, y: y - 11.5, size: 7.5, font: fontBold, color: C_INK });
+      });
+      page.drawLine({ start: { x: MARGIN_X, y: y - hdrH }, end: { x: PAGE_W - MARGIN_X, y: y - hdrH }, thickness: 0.7, color: C_LINE });
+      y -= hdrH;
+    };
+
+    const startNewPage = (contEmpName = '') => {
+      page = pdfDoc.addPage([PAGE_W, PAGE_H]);
+      y = PAGE_H - MARGIN_TOP;
+      if (contEmpName) {
+        const contTxt = sanitizePdfAscii(`${contEmpName} (continued)  -  ${bounds.pdfLabel}`);
+        page.drawText(contTxt, { x: MARGIN_X, y: y - 10, size: 8.5, font: fontBold, color: C_MUTED });
+        y -= 16;
+        drawTableHeader();
+      }
+    };
+
+    let grandPaidMin = 0;
+
+    for (const grp of groups) {
+      grandPaidMin += grp.paidMin;
+
+      const noteLines = grp.auditNote
+        ? wrapPdfText(`Office Audit Note: ${grp.auditNote}${grp.auditBy ? ` (${grp.auditBy})` : ''}`, fontOblique, 8, CONTENT_W - 14)
+        : [];
+      const noteBoxH = noteLines.length > 0 ? (noteLines.length * 10.5 + 8) : 0;
+      const minBlockH = 22 + noteBoxH + 16 + 22;
+
+      if (y - minBlockH < MARGIN_BOT) {
+        startNewPage('');
+      }
+
+      const empBarH = 20;
+      page.drawRectangle({ x: MARGIN_X, y: y - empBarH, width: CONTENT_W, height: empBarH, color: C_EMP_BG });
+      const empTitle = sanitizePdfAscii(grp.sageEmpId ? `${grp.empName}  (#${grp.sageEmpId})` : grp.empName);
+      page.drawText(empTitle, { x: MARGIN_X + 6, y: y - 13.5, size: 10, font: fontBold, color: C_WHITE });
+
+      const paidHHMM = formatMinutesHHMM(grp.paidMin);
+      const paidDec = (grp.paidMin / 60).toFixed(2);
+      const totLabel = sanitizePdfAscii(`${paidHHMM}  (${paidDec}h)`);
+      const totW = fontBold.widthOfTextAtSize(totLabel, 9.5);
+      page.drawText(totLabel, { x: PAGE_W - MARGIN_X - totW - 6, y: y - 13.5, size: 9.5, font: fontBold, color: C_WHITE });
+      y -= empBarH;
+
+      if (noteLines.length > 0) {
+        page.drawRectangle({
+          x: MARGIN_X,
+          y: y - noteBoxH,
+          width: CONTENT_W,
+          height: noteBoxH,
+          color: C_AMBER_BG,
+          borderColor: C_AMBER_BDR,
+          borderWidth: 0.6
+        });
+        noteLines.forEach((ln, idx) => {
+          page.drawText(ln, {
+            x: MARGIN_X + 7,
+            y: y - 11 - idx * 10.5,
+            size: 8,
+            font: fontOblique,
+            color: C_AMBER_INK
+          });
+        });
+        y -= noteBoxH;
+      }
+
+      drawTableHeader();
+
+      if (grp.rows.length === 0) {
+        const emptyH = 16;
+        page.drawText('No time entries recorded for this week.', { x: MARGIN_X + 4, y: y - 11, size: 7.5, font: fontOblique, color: C_MUTED });
+        y -= emptyH;
+      } else {
+        grp.rows.forEach((row, rIdx) => {
+          const fSize = 7.5;
+          const lineH = 9.5;
+          const projLines = wrapPdfText(row.projectStr, fontReg, fSize, COLS[5].w - 6);
+          const ccLines = [];
+          if (row.ccCodeStr) ccLines.push({ text: sanitizePdfAscii(row.ccCodeStr), bold: true });
+          if (row.ccDescStr) {
+            wrapPdfText(row.ccDescStr, fontReg, fSize, COLS[6].w - 6).forEach((l) => ccLines.push({ text: l, bold: false }));
+          }
+          const descLines = wrapPdfText(row.descStr, fontReg, fSize, COLS[8].w - 6);
+
+          const maxLines = Math.max(1, projLines.length, ccLines.length, descLines.length);
+          const rowH = Math.max(15, maxLines * lineH + 5);
+
+          if (y - rowH < MARGIN_BOT) {
+            startNewPage(grp.empName);
+          }
+
+          if (rIdx % 2 === 1) {
+            page.drawRectangle({ x: MARGIN_X, y: y - rowH, width: CONTENT_W, height: rowH, color: C_ZEBRA });
+          }
+
+          const rowColor = row.muted ? C_MUTED : C_INK;
+          const topTextY = y - 10.5;
+
+          page.drawText(sanitizePdfAscii(row.dateStr), { x: COLS[0].x + 3, y: topTextY, size: fSize, font: fontReg, color: rowColor });
+          page.drawText(sanitizePdfAscii(row.totalStr), { x: COLS[1].x + 3, y: topTextY, size: fSize, font: fontBold, color: rowColor });
+          if (row.startStr) page.drawText(sanitizePdfAscii(row.startStr), { x: COLS[2].x + 3, y: topTextY, size: fSize, font: fontReg, color: rowColor });
+          if (row.endStr) page.drawText(sanitizePdfAscii(row.endStr), { x: COLS[3].x + 3, y: topTextY, size: fSize, font: fontReg, color: rowColor });
+          if (row.breakStr) page.drawText(sanitizePdfAscii(row.breakStr), { x: COLS[4].x + 3, y: topTextY, size: fSize, font: fontReg, color: rowColor });
+
+          projLines.forEach((ln, li) => {
+            page.drawText(ln, { x: COLS[5].x + 3, y: topTextY - li * lineH, size: fSize, font: fontReg, color: rowColor });
+          });
+          ccLines.forEach((item, li) => {
+            page.drawText(item.text, { x: COLS[6].x + 3, y: topTextY - li * lineH, size: fSize, font: item.bold ? fontBold : fontReg, color: rowColor });
+          });
+
+          page.drawText(sanitizePdfAscii(row.typeStr), {
+            x: COLS[7].x + 3,
+            y: topTextY,
+            size: fSize,
+            font: row.typeStr === 'Entry' ? fontReg : fontBold,
+            color: rowColor
+          });
+
+          descLines.forEach((ln, li) => {
+            page.drawText(ln, { x: COLS[8].x + 3, y: topTextY - li * lineH, size: fSize, font: fontReg, color: rowColor });
+          });
+
+          y -= rowH;
+          page.drawLine({ start: { x: MARGIN_X, y }, end: { x: PAGE_W - MARGIN_X, y }, thickness: 0.4, color: C_LINE });
+        });
+      }
+
+      y -= 12;
+    }
+
+    if (y - 26 < MARGIN_BOT) startNewPage('');
+    page.drawRectangle({ x: MARGIN_X, y: y - 20, width: CONTENT_W, height: 20, color: C_HEADER_BG, borderColor: C_LINE, borderWidth: 0.8 });
+    page.drawText(sanitizePdfAscii(`Grand Total Paid Hours (${groups.length} Employees)`), {
+      x: MARGIN_X + 6, y: y - 13.5, size: 9, font: fontBold, color: C_INK
+    });
+    const grandLabel = sanitizePdfAscii(`${formatMinutesHHMM(grandPaidMin)}  (${(grandPaidMin / 60).toFixed(2)}h)`);
+    const grandW = fontBold.widthOfTextAtSize(grandLabel, 9.5);
+    page.drawText(grandLabel, { x: PAGE_W - MARGIN_X - grandW - 6, y: y - 13.5, size: 9.5, font: fontBold, color: C_INK });
+
+    const allPages = pdfDoc.getPages();
+    allPages.forEach((p, idx) => {
+      const pgTxt = `Page ${idx + 1} of ${allPages.length}`;
+      const pw = fontReg.widthOfTextAtSize(pgTxt, 7.5);
+      p.drawText(sanitizePdfAscii(`ACT Time Cards  |  ${bounds.pdfLabel}`), { x: MARGIN_X, y: 16, size: 7.5, font: fontReg, color: C_MUTED });
+      p.drawText(pgTxt, { x: PAGE_W - MARGIN_X - pw, y: 16, size: 7.5, font: fontReg, color: C_MUTED });
+    });
+
+    const pdfBytes = await pdfDoc.save();
+    const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+    downloadBlobFile(`ACT_TimeCards_${bounds.startDate}_to_${bounds.endDate}.pdf`, blob);
+    recordAudit('PAYROLL', 'EXPORT_PDF', `Exported Time Cards PDF (${groups.length} employees) for ${bounds.label}`);
+    persistLocal();
+    flushOutbox();
+    return groups.length;
   }
 
   function exportWeeklyHoursCsv(weekOffset = 0) {
@@ -3741,11 +5025,10 @@
     const cached = await LocalStore.load();
     if (cached && typeof cached === 'object') {
       if (cached.rules) {
-        tkState.rules = {
-          ...DEFAULT_RULES,
-          ...cached.rules,
-          ptoPolicy: { ...DEFAULT_RULES.ptoPolicy, ...(cached.rules.ptoPolicy || {}) }
-        };
+        tkState.rules = mergeRulesWithDefaults(cached.rules);
+      }
+      if (cached.auditNotes && typeof cached.auditNotes === 'object') {
+        tkState.auditNotes = cached.auditNotes;
       }
       if (Array.isArray(cached.workClassifications) && cached.workClassifications.length) {
         tkState.workClassifications = cached.workClassifications;
@@ -3833,6 +5116,7 @@
       tkState.timeEntries = [];
       tkState.dailyLogs = [];
       tkState.supervisorCrews = {};
+      tkState.auditNotes = {};
       tkState.auditLogs = [];
       emitChange();
       // Preserve IndexedDB cache if unsynced offline punches are still queued in outbox
@@ -3898,11 +5182,23 @@
     formatCostCodeLabel,
     findCostCode,
 
-    // Math, PTO Planning & Validation
+    // Math, Rounding, Leave Types, PTO Planning & Validation
     getWeekBounds,
     getWeekBoundsForDate,
     getEntriesForWeek,
     getPendingPtoRequests,
+    normalizePayId,
+    isUnpaidPayId,
+    isHolidayPayId,
+    isPtoBankPayId,
+    isPtoPayId,
+    isLeavePayId,
+    isNonpaidAbsenceEntry,
+    getPayIdDisplayLabel,
+    normalizeSageWorkClassCode,
+    getRoundingIntervalMin,
+    formatMinutesHHMM,
+    calcEntryMinutes,
     calcEntryHours,
     hoursToPtoWindow,
     getActiveClockHours,
@@ -3916,7 +5212,13 @@
     getEmployeePtoPolicy,
     calcEmployeePtoStatus,
     computeWeeklyHoursSummary,
+    computeSagePayrollDataset,
     getJobHoursSummary,
+
+    // Office Audit Annotations
+    getWeekAuditNotes,
+    getEmployeeAuditNote,
+    saveEmployeeAuditNote,
 
     // Mutations
     clockIn,
@@ -3964,8 +5266,10 @@
     dismissOutboxOp,
     getDailyLogAuditTrail,
 
-    // Exports (Hours Only & Field Logs)
+    // Exports (Sage 300 CRE, BusyBusy Time Cards PDF, Payroll Audit & Field Logs)
     exportSageTimeTxt,
+    exportTimeCardsPdf,
+    exportPayrollAuditCsv,
     exportWeeklyHoursCsv,
     exportCertifiedPwCsv,
     exportDailyLogsCsv
